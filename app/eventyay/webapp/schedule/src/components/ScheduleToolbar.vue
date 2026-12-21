@@ -70,9 +70,10 @@
 					:aria-label="languageGroup.title",
 					@click="toggleFilterDropdown(languageGroup.refKey)")
 					span.filter-title.filter-icon-title
-						svg.tb-icon(viewBox="0 0 24 24", fill="currentColor", aria-hidden="true")
-							path(d="M12.87 15.07l-2.54-2.51c.86-1.02 1.52-2.12 1.99-3.28H14V7h-4V5H8v2H4v2h7.17c-.39 1.17-.96 2.27-1.7 3.25-.48-.63-.9-1.31-1.25-2.03H6.1c.5 1.09 1.17 2.14 2 3.11L3 20h2l5-5 3.11 3.11.76-3.04z")
-							path(d="M15.5 11h-2L9 22h2l1-3h4l1 3h2l-3.5-11zm-2.3 6 .8-2.8.8 2.8h-1.6z")
+						svg.tb-icon(viewBox="0 0 24 24", fill="none", stroke="currentColor", stroke-width="2", stroke-linecap="round", stroke-linejoin="round", aria-hidden="true")
+							circle(cx="12", cy="12", r="10")
+							line(x1="2", y1="12", x2="22", y2="12")
+							path(d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z")
 						span.filter-dot(v-if="selectedCount(languageGroup) > 0")
 				.filter-dropdown-menu(v-if="openFilterDropdowns[languageGroup.refKey]")
 					template(v-if="languageGroup.data.length")
@@ -160,14 +161,14 @@
 						line(x1="3", y1="12", x2="3.01", y2="12")
 						line(x1="3", y1="18", x2="3.01", y2="18")
 				span.sessions-toggle-label {{ sessionsMode ? t.cal : t.list }}
-		.toolbar-center(v-if="!isListView && days && days.length > 1", ref="dayNavCenter")
+		.toolbar-center(v-if="!isFeaturedPage && days && days.length > 1", ref="dayNavCenter")
 			button.day-arrow(v-if="showDayArrows", :disabled="dayWindowStart <= 0", @click="shiftDays(-1)", :title="t.previous_days", :aria-label="t.previous_days")
 				svg(viewBox="0 0 24 24", fill="none", stroke="currentColor", stroke-width="2")
 					path(d="M15 18l-6-6 6-6")
 			button.day-btn(
 				v-for="day in visibleDays",
 				:key="day.id",
-				:class="{active: currentDay === day.id}",
+				:class="{active: isDayActive(day.id)}"
 				@click="$emit('selectDay', day.id)")
 				| {{ day.label }}
 			button.day-arrow(v-if="showDayArrows", :disabled="dayWindowStart + dayWindowSize >= days.length", @click="shiftDays(1)", :title="t.next_days", :aria-label="t.next_days")
@@ -225,7 +226,7 @@
 							svg.chevron-icon(:class="{open: tzOpen}", viewBox="0 0 24 24", fill="none", stroke="currentColor", stroke-width="2")
 								path(d="M6 9l6 6 6-6")
 						.tz-dropdown-menu(v-if="tzOpen")
-							.tz-section-label Pinned
+							.tz-section-label {{ t.pinned }}
 							.tz-option(
 								v-for="option in pinnedTimezones",
 								:key="option.id",
@@ -344,6 +345,8 @@
 </template>
 
 <script>
+import { applyPrintCoverageClass, applyPrintFullscreenClass, runSchedulePrint, syncAfterPrint, syncBeforePrint } from '../schedulePrint'
+
 const FA_SVG_MAP = {
 	'fa-calendar': '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
 	'fa-code': '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>',
@@ -397,9 +400,13 @@ export default {
 		sortOptions: { type: Array, default: () => ['title', 'title_desc'] },
 		timeDensityMinutes: { type: Number, default: 30 },
 		isFeaturedPage: { type: Boolean, default: false },
-		isListView: { type: Boolean, default: false }
+		isListView: { type: Boolean, default: false },
+		selectedDay: { type: String, default: null },
+		preparePrint: { type: Function, default: null },
+		printReady: { type: Boolean, default: true },
+		holdIncompletePrint: { type: Boolean, default: false }
 	},
-	emits: ['fullscreen-change', 'toggleFavs', 'resetFilters', 'saveTimezone', 'update:currentTimezone', 'update:searchQuery', 'update:recordingFilter', 'update:sortBy', 'update:includeRoomSortKey', 'update:includeDateSortKey', 'update:includePopularitySortKey', 'update:shareStarredSessions', 'filterToggle', 'selectDay', 'goToNow', 'toggleSessionsMode', 'setTimeDensityMinutes'],
+	emits: ['fullscreen-change', 'print-fullscreen-change', 'print-state-change', 'print-error', 'toggleFavs', 'resetFilters', 'saveTimezone', 'update:currentTimezone', 'update:searchQuery', 'update:recordingFilter', 'update:sortBy', 'update:includeRoomSortKey', 'update:includeDateSortKey', 'update:includePopularitySortKey', 'update:shareStarredSessions', 'filterToggle', 'selectDay', 'goToNow', 'toggleSessionsMode', 'setTimeDensityMinutes'],
 	data() {
 		return {
 			exportOpen: false,
@@ -426,7 +433,7 @@ export default {
 				group.refKey !== 'language' && Array.isArray(group.data) && group.data.some(item => item.selected)
 			);
 			const recordingActive = this.showRecordingFilter && this.recordingModel !== 'all';
-			return groupActive || recordingActive;
+			return groupActive || recordingActive || !!this.selectedDay;
 		},
 		t() {
 			const m = this.translationMessages || {}
@@ -478,6 +485,9 @@ export default {
 				minutes: m.minutes || this.$t('min'),
 				list: this.$t('List'),
 				cal: this.$t('Calendar'),
+				pinned: m.pinned || this.$t('Pinned'),
+				local: m.local || this.$t('local'),
+				event: m.event || this.$t('event'),
 			}
 		},
 		timeDensityOptions() {
@@ -588,8 +598,8 @@ export default {
 				pinned.push({ id, label: `${id.replace(/_/g, ' ')} (${suffix})` })
 				seen.add(id)
 			}
-			addTimezone(this.userTimezone, 'local')
-			addTimezone(this.scheduleTimezone, 'event')
+			addTimezone(this.userTimezone, this.t.local)
+			addTimezone(this.scheduleTimezone, this.t.event)
 			return pinned
 		},
 		otherTimezones() {
@@ -660,7 +670,9 @@ export default {
 	},
 	mounted() {
 		document.addEventListener('click', this.outsideClick, true)
-		document.addEventListener('fullscreenchange', this.onFullscreenChange)
+		document.addEventListener('keydown', this.onFullscreenKeydown)
+		window.addEventListener('beforeprint', this.onBeforePrint)
+		window.addEventListener('afterprint', this.onAfterPrint)
 		if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
 			this._stackedToolbarMq = window.matchMedia(`(max-width: ${STACKED_TOOLBAR_MAX_WIDTH}px)`)
 			this._onStackedToolbarMqChange = () => {
@@ -694,7 +706,12 @@ export default {
 	},
 	beforeUnmount() {
 		document.removeEventListener('click', this.outsideClick, true)
-		document.removeEventListener('fullscreenchange', this.onFullscreenChange)
+		document.removeEventListener('keydown', this.onFullscreenKeydown)
+		window.removeEventListener('beforeprint', this.onBeforePrint)
+		window.removeEventListener('afterprint', this.onAfterPrint)
+		if (this.isFullscreen) this.$emit('fullscreen-change', false)
+		this.setFullscreenDocumentState(false)
+		this.setPrintFullscreenState(false)
 		if (this._stackedToolbarMq && this._onStackedToolbarMqChange) {
 			if (typeof this._stackedToolbarMq.removeEventListener === 'function') {
 				this._stackedToolbarMq.removeEventListener('change', this._onStackedToolbarMqChange)
@@ -898,22 +915,59 @@ export default {
 		selectedCount(group) {
 			return group.data.filter(i => i.selected).length
 		},
-		toggleFullscreen() {
-			const target = this.fullscreenTarget || this.$el.closest('.pretalx-schedule') || document.documentElement
-			if (!document.fullscreenElement) {
-				target.requestFullscreen?.().catch(err => {
-					console.error('Fullscreen request failed:', err)
-				})
-			} else {
-				document.exitFullscreen?.()
+		setFullscreenDocumentState(active) {
+			if (typeof document !== 'undefined' && document.documentElement) {
+				document.documentElement.classList.toggle('schedule-is-fullscreen', Boolean(active))
 			}
 		},
-		onFullscreenChange() {
-			this.isFullscreen = !!document.fullscreenElement
+		toggleFullscreen() {
+			this.isFullscreen = !this.isFullscreen
+			this.setFullscreenDocumentState(this.isFullscreen)
 			this.$emit('fullscreen-change', this.isFullscreen)
 		},
+		onFullscreenKeydown(event) {
+			if (event.key === 'Escape' && this.isFullscreen) {
+				this.isFullscreen = false
+				this.setFullscreenDocumentState(false)
+				this.$emit('fullscreen-change', false)
+			}
+		},
+		setPrintFullscreenState(active) {
+			applyPrintFullscreenClass(active)
+			this.$emit('print-fullscreen-change', Boolean(active))
+		},
+		markPrintCoverage(forceClear = false) {
+			applyPrintCoverageClass(this.fullscreenTarget, {
+				forceClear,
+				holdIncompletePrint: this.holdIncompletePrint,
+				printReady: this.printReady,
+				fallback: this.$el?.parentElement,
+			})
+		},
+		onBeforePrint() {
+			syncBeforePrint({
+				isFullscreen: this.isFullscreen,
+				setPrintFullscreen: active => this.setPrintFullscreenState(active),
+				markCoverage: () => this.markPrintCoverage(),
+			})
+			this.$emit('print-state-change', true)
+		},
+		onAfterPrint() {
+			syncAfterPrint({
+				setPrintFullscreen: active => this.setPrintFullscreenState(active),
+				markCoverage: forceClear => this.markPrintCoverage(forceClear),
+			})
+			this.$emit('print-state-change', false)
+		},
 		printSchedule() {
-			window.print()
+			return runSchedulePrint({
+				isFullscreen: this.isFullscreen,
+				setPrintFullscreen: active => this.setPrintFullscreenState(active),
+				preparePrint: this.preparePrint,
+				markCoverage: forceClear => this.markPrintCoverage(forceClear),
+				emitState: active => this.$emit('print-state-change', active),
+				emitError: error => this.$emit('print-error', error),
+			})
 		},
 		faIconSvg(icon) {
 			if (!icon) return ''
@@ -955,6 +1009,15 @@ export default {
 		toggleFilter(item) {
 			item.selected = !item.selected
 			this.$emit('filterToggle', item)
+		},
+		isDayActive(dayId) {
+			if (this.selectedDay) {
+				return this.selectedDay === dayId
+			}
+			if (this.sessionsMode) {
+				return false
+			}
+			return this.currentDay === dayId
 		},
 		ensureCurrentDayVisible() {
 			if (!this.days || this.days.length <= 1) return
@@ -2040,9 +2103,9 @@ export default {
 			fill: none
 		}
 		.language-filter-area svg.tb-icon {
-			fill: #111
+			fill: none
 			color: #111
-			stroke: none
+			stroke: #111
 		}
 		.sessions-toggle-label
 			display: none
@@ -2137,8 +2200,4 @@ export default {
 			order: 60
 		.fullscreen-desktop
 			order: 70
-
-@media print
-	.c-schedule-toolbar
-		display: none
 </style>

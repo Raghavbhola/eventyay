@@ -2,7 +2,8 @@ import copy
 import json
 from collections import Counter
 from dataclasses import replace
-from urllib.parse import urlencode
+from itertools import islice
+from urllib.parse import urlencode, urlparse
 
 from dateutil import rrule
 from django.conf import settings
@@ -13,11 +14,12 @@ from django.db import transaction
 from django.db.models import Count as DbCount, F, OuterRef, Prefetch, Q, Subquery
 from django.db.models.functions import Lower, TruncDate
 from django.forms.models import BaseModelFormSet, inlineformset_factory
-from django.http import Http404, HttpResponse, JsonResponse
+from django.http import Http404, HttpResponse, JsonResponse, QueryDict
 from django.shortcuts import get_object_or_404, redirect
 from django.template.loader import render_to_string
 from django.utils import feedgenerator
 from django.utils.functional import cached_property
+from django.utils.html import strip_tags
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.translation import gettext, gettext_lazy as _
 from django.views.generic import FormView, ListView, TemplateView, UpdateView, View
@@ -39,7 +41,6 @@ from eventyay.base.models import (
     Tag,
     User,
 )
-from eventyay.base.models.auth import display_name_sort_key
 from eventyay.base.models.base import CachedFile
 from eventyay.base.models.cfp import BUILTIN_SESSION_FIELDS, BUILTIN_SPEAKER_FIELDS, normalize_field_order
 from eventyay.base.models.submission import SpeakerRole
@@ -53,6 +54,7 @@ from eventyay.base.services.etherpad import (
 from eventyay.base.services.orderimport import parse_csv
 from eventyay.base.services.talkimport import import_submissions
 from eventyay.base.views.tasks import AsyncAction
+from eventyay.cfp.flow import get_flow_field_texts
 from eventyay.common.exceptions import SubmissionError
 from eventyay.common.forms.fields import SizeFileInput
 from eventyay.common.session_video import (
@@ -76,7 +78,7 @@ from eventyay.common.views.mixins import (
     Sortable,
 )
 from eventyay.consts import SizeKey
-from eventyay.orga.forms.importers import SessionImportProcessForm
+from eventyay.orga.forms.importers import CSV_SAMPLE_ROW_LIMIT, SessionImportProcessForm, csv_sample_values
 from eventyay.orga.forms.submission import (
     AddSpeakerForm,
     AddSpeakerInlineForm,
@@ -84,6 +86,8 @@ from eventyay.orga.forms.submission import (
     SubmissionForm,
     SubmissionStateChangeForm,
 )
+from eventyay.orga.speaker_names import event_speaker_sort_key, prime_event_speaker_names
+from eventyay.orga.submission_bulk import BULK_STATUS_STATES, orga_submission_state_label
 from eventyay.orga.templatetags.staff_session import has_event_perm
 from eventyay.orga.utils.speakers import (
     get_submission_answers,
@@ -101,14 +105,54 @@ from eventyay.talk_rules.agenda import is_agenda_submission_visible
 from eventyay.talk_rules.person import is_only_reviewer
 from eventyay.talk_rules.submission import (
     annotate_assigned,
+    annotate_reviewer_access,
     get_reviewer_tracks,
     limit_for_reviewers,
 )
 from eventyay.talk_rules.tracks import apply_track_limit, user_has_track_limits
 
 
-class SubmissionViewMixin(PermissionRequired):
+class SessionVideosContextMixin:
+    @cached_property
+    def _session_videos_texts(self):
+        return get_flow_field_texts(self.request.event, 'session_videos', self.request.LANGUAGE_CODE)
+
+    @context
+    def session_videos_label(self):
+        return self._session_videos_texts.label
+
+    @context
+    def session_videos_help_text(self):
+        return self._session_videos_texts.help_text
+
+    @context
+    def session_videos_has_custom_help_text(self):
+        return self._session_videos_texts.has_custom_help_text
+
+    @context
+    def session_videos_column_label(self):
+        if self._session_videos_texts.has_custom_label:
+            return self._session_videos_texts.label
+        return gettext('Video')
+
+    @context
+    def session_videos_tooltip(self):
+        if self._session_videos_texts.has_custom_help_text:
+            return strip_tags(self._session_videos_texts.help_text)
+        return gettext('Add a YouTube, Vimeo, or Wikimedia Commons link shown as an embed on the public session page.')
+
+
+class SubmissionViewMixin(SessionVideosContextMixin, PermissionRequired):
+    # Deleted sessions are hidden from organiser views by default. Read-only views
+    # and state changes (which can restore a deleted session) opt in explicitly.
+    include_deleted = False
+
     def get_queryset(self):
+        return self.get_submission_queryset()
+
+    def get_submission_queryset(self):
+        if self.include_deleted:
+            return Submission.all_objects.filter(event=self.request.event).exclude(state=SubmissionStates.DRAFT)
         return Submission.objects.filter(event=self.request.event)
 
     def get_object(self):
@@ -150,11 +194,25 @@ class ReviewerSubmissionFilter:
         if self.is_only_reviewer:
             return get_reviewer_tracks(self.request.event, self.request.user)
 
-    def get_queryset(self, for_review=False):
+    def get_queryset(self, for_review=False, include_deleted=None):
+        if include_deleted is None:
+            include_deleted = getattr(self, 'include_deleted', False)
+        submissions = (
+            self.request.event.submissions(manager='all_objects').exclude(state=SubmissionStates.DRAFT)
+            if include_deleted
+            else self.request.event.submissions.all()
+        )
         queryset = (
-            self.request.event.submissions.all()
+            submissions
             .select_related('submission_type', 'event', 'track')
-            .prefetch_related(Prefetch('speakers', queryset=User.objects.order_by(display_name_sort_key(), 'pk')))
+            .prefetch_related(
+                Prefetch(
+                    'speakers',
+                    queryset=User.objects.annotate(
+                        event_speaker_sort=event_speaker_sort_key(self.request.event)
+                    ).order_by('event_speaker_sort', 'pk'),
+                )
+            )
         )
         if self.is_only_reviewer:
             queryset = limit_for_reviewers(queryset, self.request.event, self.request.user, self.limit_tracks)
@@ -169,6 +227,7 @@ class SubmissionStateChange(SubmissionViewMixin, FormView):
     form_class = SubmissionStateChangeForm
     permission_required = 'base.state_change_submission'
     template_name = 'orga/submission/state_change.html'
+    include_deleted = True
     TARGETS = {
         'submit': SubmissionStates.SUBMITTED,
         'accept': SubmissionStates.ACCEPTED,
@@ -250,8 +309,35 @@ class SubmissionStateChange(SubmissionViewMixin, FormView):
         if self.object.state == SubmissionStates.DELETED and (not url or self.object.code in url):
             return self.request.event.orga_urls.submissions
         elif url and url_has_allowed_host_and_scheme(url, allowed_hosts=None):
+            if self._is_emptied_state_list(url):
+                return self.request.event.orga_urls.submissions
             return url
         return self.request.event.orga_urls.submissions
+
+    def _is_emptied_state_list(self, url):
+        """Whether ``url`` is the session list filtered by state, with nothing left to show.
+
+        When a state change moves the last session out of the filtered list (for
+        example the last deleted or submitted one), organisers go back to the full
+        list instead of an empty view.
+        """
+        parsed = urlparse(url)
+        list_path = urlparse(str(self.request.event.orga_urls.submissions)).path
+        if parsed.path.rstrip('/') != list_path.rstrip('/'):
+            return False
+        query = QueryDict(parsed.query)
+        if not query.getlist('state'):
+            return False
+        form = SubmissionFilterForm(data=query, event=self.request.event)
+        if not form.is_valid():
+            return False
+        with scope(event=self.request.event):
+            submissions = Submission.all_objects.filter(event=self.request.event).exclude(state=SubmissionStates.DRAFT)
+            # Match the track access limits the list itself applies, so sessions on
+            # inaccessible tracks don't keep the organiser on an empty filtered list.
+            if user_has_track_limits(self.request.event, self.request.user):
+                submissions = apply_track_limit(submissions, self.request.event, self.request.user)
+            return not form.filter_queryset(submissions).exists()
 
     @context
     def next(self):
@@ -312,6 +398,14 @@ class SubmissionSpeakers(ReviewerSubmissionFilter, SubmissionViewMixin, FormView
     template_name = 'orga/submission/speakers.html'
     permission_required = 'base.orga_list_speakerprofile'
     form_class = AddSpeakerInlineForm
+    include_deleted = True
+
+    def dispatch(self, request, *args, **kwargs):
+        # Speakers of a deleted session can be viewed, but not changed or invited.
+        # Permissions are checked first so the deleted state is not exposed.
+        if request.method not in ('GET', 'HEAD', 'OPTIONS') and self.has_permission() and self.object.is_deleted:
+            raise Http404()
+        return super().dispatch(request, *args, **kwargs)
 
     @context
     @cached_property
@@ -938,14 +1032,34 @@ class SubmissionContent(ActionFromUrl, ReviewerSubmissionFilter, SubmissionViewM
                             )
                             self.new_speaker_form.save_speaker_questions(speaker)
                         elif email:
+                            # Recheck skipped questions before add_speaker can create a profile or send mail.
+                            removed_id = self.new_speaker_form.removed_speaker_id
+                            if removed_id is not None:
+                                with scope(event=self.request.event):
+                                    user_exists = User.objects.select_for_update().filter(
+                                        pk=removed_id, email__iexact=email
+                                    ).exists()
+                                    if not user_exists or not SpeakerProfile.objects.select_for_update().filter(
+                                        event=self.request.event, user_id=removed_id, removed_at__isnull=False
+                                    ).exists():
+                                        form.add_error(None, _('The speaker profile changed. Reload and try again.'))
+                                        raise RollbackTransaction()
                             speaker, _invitation = form.instance.add_speaker(
                                 email=email,
                                 name=self.new_speaker_form.cleaned_data.get('name', ''),
                                 locale=self.new_speaker_form.cleaned_data.get('locale'),
                                 user=self.request.user,
                                 biography=self.new_speaker_form.cleaned_data.get('biography'),
+                                send_immediately=self.new_speaker_form.cleaned_data.get('send_immediately', True),
                             )
-                            self.new_speaker_form.save_speaker_questions(speaker)
+                            with scope(event=self.request.event):
+                                is_removed = SpeakerProfile.objects.filter(
+                                    event=self.request.event,
+                                    user=speaker,
+                                    removed_at__isnull=False,
+                                ).exists()
+                            if not is_removed:
+                                self.new_speaker_form.save_speaker_questions(speaker)
                     elif existing_speaker_ids and self.request.user.has_perm(
                         'base.orga_list_speakerprofile', self.request.event
                     ):
@@ -954,12 +1068,42 @@ class SubmissionContent(ActionFromUrl, ReviewerSubmissionFilter, SubmissionViewM
                         except (TypeError, ValueError):
                             requested_ids = []
                         if requested_ids:
+                            requested_id_set = set(requested_ids)
                             with scope(event=self.request.event):
-                                profiles = SpeakerProfile.objects.filter(
-                                    pk__in=requested_ids,
-                                    event=self.request.event,
-                                    user__isnull=False,
-                                ).select_related('user')
+                                pre_lock_pairs = list(
+                                    SpeakerProfile.objects.filter(
+                                        pk__in=requested_id_set,
+                                        event=self.request.event,
+                                        user__isnull=False,
+                                    ).values_list('pk', 'user_id')
+                                )
+                                pre_lock_profile_ids = [pk for pk, _ in pre_lock_pairs]
+                                if set(pre_lock_profile_ids) != requested_id_set:
+                                    raise RollbackTransaction()
+                                user_ids = sorted({user_id for _, user_id in pre_lock_pairs})
+                                if user_ids:
+                                    # Lock User before SpeakerProfile (same order as delete_event_profile)
+                                    # so a concurrent deletion cannot commit a session link without a profile.
+                                    locked_user_ids = list(
+                                        User.objects.select_for_update()
+                                        .filter(pk__in=user_ids)
+                                        .order_by('pk')
+                                        .values_list('pk', flat=True)
+                                    )
+                                    profiles = list(
+                                        SpeakerProfile.objects.select_for_update()
+                                        .filter(
+                                            pk__in=pre_lock_profile_ids,
+                                            event=self.request.event,
+                                            user_id__in=locked_user_ids,
+                                        )
+                                        .select_related('user')
+                                        .order_by('pk')
+                                    )
+                                else:
+                                    profiles = []
+                                if len(profiles) != len(pre_lock_profile_ids):
+                                    raise RollbackTransaction()
                             for profile in profiles:
                                 form.instance.speakers.add(profile.user)
                 else:
@@ -1000,6 +1144,7 @@ class SubmissionContent(ActionFromUrl, ReviewerSubmissionFilter, SubmissionViewM
 class SubmissionContentView(SubmissionContent):
     template_name = 'orga/submission/content.html'
     http_method_names = ['get', 'head', 'options']
+    include_deleted = True
 
     @context
     @cached_property
@@ -1089,16 +1234,25 @@ class BaseSubmissionList(Sortable, ReviewerSubmissionFilter, PaginationMixin, Li
     def _get_base_queryset(self, for_review=False):
         # If somebody has *only* reviewer permissions for this event, they can only
         # see the proposals they can review.
-        qs = super().get_queryset(for_review=for_review).order_by('-id')
+        qs = super().get_queryset(for_review=for_review, include_deleted=True).order_by('-id')
         if not self.filter_form.is_valid():
-            return qs
+            return qs.exclude(state=SubmissionStates.DELETED)
         return self.filter_form.filter_queryset(qs)
 
     def get_queryset(self):
         return self.sort_queryset(self._get_base_queryset()).distinct()
 
+    def get_context_data(self, **kwargs):
+        ctx = super().get_context_data(**kwargs)
+        submissions = ctx.get('submissions') or ctx.get('object_list') or []
+        prime_event_speaker_names(
+            self.request,
+            [speaker.pk for submission in submissions for speaker in submission.speakers.all()],
+        )
+        return ctx
 
-class SubmissionList(EventPermissionRequired, BaseSubmissionList):
+
+class SubmissionList(SessionVideosContextMixin, EventPermissionRequired, BaseSubmissionList):
     template_name = 'orga/submission/list.html'
     permission_required = 'base.orga_list_submission'
     paginate_by = 25
@@ -1121,23 +1275,25 @@ class SubmissionList(EventPermissionRequired, BaseSubmissionList):
 
     @context
     def current_sort(self) -> str:
-        sort_key = self.request.GET.get('sort')
-        if not sort_key or sort_key == 'default':
-            return self.default_sort_field
-        if sort_key.lstrip('-') == 'speakers' and not self.can_view_speakers:
-            return self.default_sort_field
-        return sort_key
+        sort_key = self._normalize_sort_key(self.request.GET.get('sort') or '')
+        if sort_key in ('speakers', '-speakers'):
+            return sort_key if self.can_view_speakers else ''
+        return super().current_sort()
 
     def sort_queryset(self, qs):
-        sort_key = self.request.GET.get('sort') or ''
-        if sort_key.lstrip('-') != 'speakers' or not self.can_view_speakers:
+        sort_key = self._normalize_sort_key(self.request.GET.get('sort') or '')
+        if sort_key not in ('speakers', '-speakers') or not self.can_view_speakers:
             return super().sort_queryset(qs)
         # Sort by the first speaker shown in the Speakers column, so a session with
         # several speakers has exactly one, predictable position. Sessions without
         # speakers go last in both directions.
         first_speaker = (
             SpeakerRole.objects.filter(submission=OuterRef('pk'))
-            .annotate(name=display_name_sort_key('user__'))
+            .annotate(
+                name=event_speaker_sort_key(
+                    self.request.event, user_id_field='user_id', account_prefix='user__'
+                )
+            )
             .order_by('name', 'user__pk')
             .values('name')[:1]
         )
@@ -1165,14 +1321,17 @@ class SubmissionList(EventPermissionRequired, BaseSubmissionList):
     def session_videos_enabled(self):
         return event_session_videos_enabled(self.request.event)
 
-    @context
-    def submission_colspan(self):
-        can_change_submission = has_event_perm(
+    @cached_property
+    def can_change_submission(self) -> bool:
+        return has_event_perm(
             'base.state_change_submission',
             self.request.user,
             self.request,
             self.request.event,
         )
+
+    @context
+    def submission_colspan(self):
         can_view_speakers = has_event_perm(
             'base.orga_list_speakerprofile',
             self.request.user,
@@ -1190,11 +1349,35 @@ class SubmissionList(EventPermissionRequired, BaseSubmissionList):
             colspan += 1
         if use_tracks:
             colspan += 1
-        if can_change_submission:
+        if self.can_change_submission:
             colspan += 2  # Featured and Actions columns
             if session_videos_enabled:
                 colspan += 1
+        if self.can_bulk_change:
+            colspan += 1
         return colspan
+
+    @context
+    @cached_property
+    def can_bulk_change(self) -> bool:
+        return has_event_perm(
+            'base.orga_update_submission',
+            self.request.user,
+            self.request,
+            self.request.event,
+        )
+
+    @context
+    def bulk_status_choices(self):
+        if not self.can_bulk_change:
+            return ()
+        return tuple((state, orga_submission_state_label(state)) for state in BULK_STATUS_STATES)
+
+    def get_reviewable_pks(self, submissions) -> set[int]:
+        event, user = self.request.event, self.request.user
+        queryset = event.submissions(manager='all_objects').filter(pk__in=[submission.pk for submission in submissions])
+        queryset = annotate_reviewer_access(annotate_assigned(queryset, event, user), event, user)
+        return set(queryset.filter(reviewer_has_access=True).values_list('pk', flat=True))
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -1206,6 +1389,10 @@ class SubmissionList(EventPermissionRequired, BaseSubmissionList):
         ctx = super().get_context_data(**kwargs)
         submissions = ctx.get('submissions') or ctx.get('object_list') or []
         enabled = event_session_videos_enabled(self.request.event)
+        # Organizers can open every review page, so only check access for reviewers who see the action column.
+        reviewable_pks = set()
+        if self.can_change_submission and not self.can_bulk_change:
+            reviewable_pks = self.get_reviewable_pks(submissions)
         for submission in submissions:
             if enabled:
                 urls = video_urls_from_prefetched_submission(submission)
@@ -1213,6 +1400,7 @@ class SubmissionList(EventPermissionRequired, BaseSubmissionList):
                 urls = []
             submission.session_video_urls = urls
             submission.session_video_urls_json = json.dumps(urls)
+            submission.show_review_link = self.can_bulk_change or submission.pk in reviewable_pks
         if self.request.event.tracks.exists():
             ctx['track_colors'] = {
                 track.pk: track.color
@@ -1227,13 +1415,14 @@ class FeedbackList(SubmissionViewMixin, PaginationMixin, ListView):
     context_object_name = 'feedback'
     paginate_by = 25
     permission_required = 'base.view_feedback_submission'
+    include_deleted = True
 
     def get_queryset(self):
         return self.submission.feedback.all().order_by('pk')
 
     def get_object(self):
         return get_object_or_404(
-            Submission.objects.filter(event=self.request.event),
+            self.get_submission_queryset(),
             code__iexact=self.kwargs.get('code'),
         )
 
@@ -1309,6 +1498,7 @@ class SubmissionVideoLink(SubmissionViewMixin, View):
 
 class ApplyPending(SubmissionViewMixin, View):
     permission_required = 'base.state_change_submission'
+    include_deleted = True
 
     def post(self, request, *args, **kwargs):
         submission = self.object
@@ -1349,12 +1539,13 @@ class SubmissionHistory(SubmissionViewMixin, ListView):
     permission_required = 'base.orga_update_submission'
     paginate_by = 200
     context_object_name = 'log_entries'
+    include_deleted = True
 
     @context
     @cached_property
     def submission(self):
         return get_object_or_404(
-            Submission.objects.filter(event=self.request.event),
+            self.get_submission_queryset(),
             code__iexact=self.kwargs.get('code'),
         )
 
@@ -1866,6 +2057,14 @@ class CommentList(SubmissionViewMixin, FormView):
     permission_required = 'base.view_submissioncomment'
     write_permission_required = 'base.add_submissioncomment'
     form_class = SubmissionCommentForm
+    include_deleted = True
+
+    def dispatch(self, request, *args, **kwargs):
+        # Comments of a deleted session can be read, but not added.
+        # Permissions are checked first so the deleted state is not exposed.
+        if request.method not in ('GET', 'HEAD', 'OPTIONS') and self.has_permission() and self.object.is_deleted:
+            raise Http404()
+        return super().dispatch(request, *args, **kwargs)
 
     def get_form_kwargs(self):
         kwargs = super().get_form_kwargs()
@@ -1877,6 +2076,14 @@ class CommentList(SubmissionViewMixin, FormView):
     @cached_property
     def comments(self):
         return self.object.comments.all().select_related('user').order_by('created')
+
+    def get_context_data(self, **kwargs):
+        ctx = super().get_context_data(**kwargs)
+        prime_event_speaker_names(
+            self.request,
+            [comment.user_id for comment in self.comments if comment.user_id],
+        )
+        return ctx
 
     def form_valid(self, form):
         form.save()
@@ -1965,7 +2172,7 @@ class SubmissionImportProcessView(ImportProcessRedirectMixin, EventPermissionReq
         if 'async_id' in request.GET and settings.HAS_CELERY:
             return super().dispatch(request, *args, **kwargs)
         try:
-            _ = self.file
+            self.file
         except Http404:
             messages.error(request, _('The uploaded CSV file is missing or expired. Please upload it again.'))
             return redirect(self.import_settings_url)
@@ -1984,24 +2191,26 @@ class SubmissionImportProcessView(ImportProcessRedirectMixin, EventPermissionReq
     def parsed(self):
         return parse_csv(self.file.file, settings.MAX_SIZE_CONFIG[SizeKey.UPLOAD_SIZE_CSV])
 
+    def _parsed_rows(self):
+        if not hasattr(self, '_cached_parsed_rows'):
+            self._cached_parsed_rows = list(islice(self.parsed, CSV_SAMPLE_ROW_LIMIT)) if self.parsed else []
+        return self._cached_parsed_rows
+
     def get_form_kwargs(self):
         kwargs = super().get_form_kwargs()
-        kwargs['headers'] = self.parsed.fieldnames if self.parsed else []
+        headers = list(self.parsed.fieldnames or []) if self.parsed else []
+        kwargs['headers'] = headers
         kwargs['event'] = self.request.event
         kwargs['initial'] = self.request.event.settings.submission_import_settings
+        kwargs['sample_values'] = csv_sample_values(self._parsed_rows(), headers)
         return kwargs
 
     @context
     def preview_rows(self):
         if not self.parsed:
             return []
-        rows = []
         headers = self.parsed.fieldnames or []
-        for i, row in enumerate(self.parsed):
-            if i >= 5:
-                break
-            rows.append([row.get(h, '') for h in headers])
-        return rows
+        return [[row.get(header, '') for header in headers] for row in self._parsed_rows()[:5]]
 
     @context
     def headers(self):
