@@ -10,6 +10,8 @@ from django_scopes import scopes_disabled
 from eventyay.control.forms.admin.vouchers import InvoiceVoucherForm
 from eventyay.multidomain.urlreverse import build_absolute_uri
 
+from eventyay.base.models.log import LogEntry
+
 from eventyay.base.models import (
     Event,
     Product as Item,
@@ -498,6 +500,24 @@ class VoucherFormTest(SoupTestMixin, TransactionTestCase):
                 'itemvar': '%d' % self.shirt.pk,
             }
         )
+        def test_create_bulk_logs_correct_codes(self):
+            codes = ['ABCDE', 'DEFGH', 'IJKLM']
+
+            self._create_bulk_vouchers({
+                'codes': '\n'.join(codes),
+                'itemvar': str(self.ticket.pk),
+            })
+
+            with scopes_disabled():
+                for code in codes:
+                    voucher = Voucher.objects.get(code=code)
+
+                    log = LogEntry.objects.get(
+                        action_type='eventyay.voucher.added',
+                        object_id=voucher.pk,
+                    )
+
+                    assert log.json_data['code'] == code
 
     def test_create_bulk_many(self):
         self._create_bulk_vouchers(

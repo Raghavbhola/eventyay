@@ -471,7 +471,7 @@ class VoucherBulkCreate(EventPermissionRequiredMixin, AsyncFormView):
             for v in batch_vouchers:
                 voucherids.append(v.pk)
                 data = dict(form.cleaned_data)
-                data['code'] = code
+                data['code'] = v.code
                 data['bulk'] = True
                 del data['codes']
                 log_entries.append(
