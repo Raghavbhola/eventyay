@@ -9,12 +9,25 @@ on:
       - "app/**/**.py"
       - "app/pyproject.toml"
       - "app/uv.lock"
+      - "app/tests/stable/.test_durations"
       - ".github/workflows/video-backend-ci.yml"
+      - ".github/actions/migrated-test-db/**"
 
 env:
   PYTHON_VERSION: "3.12"
   NODE_VERSION: "22"
 
+concurrency:
+  # PRs: a new push cancels checks still running for older commits of the same PR.
+  # Branch pushes: grouped per commit, so they never cancel or replace each other.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# Poll every second with the same nominal 50s retry window. TCP probes skip
+# the temporary socket-only PostgreSQL server used during initialization.
 jobs:
   python-uv-check:
     name: Backend validation (uv + Django checks)
@@ -26,9 +39,9 @@ jobs:
           - 6379:6379
         options: >-
           --health-cmd="redis-cli ping"
-          --health-interval=10s
+          --health-interval=1s
           --health-timeout=5s
-          --health-retries=5
+          --health-retries=50
     steps:
       - uses: actions/checkout@v7
 
@@ -73,13 +86,34 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Test video playback, captions and audio recovery
+        run: node --test src/lib/*.test.js src/lib/webrtc/*.test.js src/store/*.test.js
+
       - name: Build video
         run: npm run build
 
   pytest-integration:
-    name: Integration tests (pytest)
+    name: Integration tests (pytest) (shard ${{ matrix.group }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
-    needs: python-uv-check
+    # Starts alongside the Django checks instead of after them; a broken
+    # project fails here too, so waiting only delayed every shard.
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep SPLITS in refresh-test-durations.yml in sync with this list.
+        group: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    env:
+      EVY_POSTGRES_USER: eventyay
+      EVY_POSTGRES_PASSWORD: eventyay
+      EVY_POSTGRES_DB: eventyay-db
+      EVY_POSTGRES_HOST: localhost
+      EVY_POSTGRES_PORT: "5432"
+      EVY_REDIS_URL: redis://localhost:6379/0
+      EVY_SECRET_KEY: ci-test-secret-key
+      EVY_DEBUG: "true"
+      EVY_RUNNING_ENVIRONMENT: testing
+      # DJANGO_SETTINGS_MODULE is set only where pytest runs: plugin builds in
+      # uv sync read it and fail before eventyay is installed.
     services:
       postgres:
         image: postgres:16
@@ -90,19 +124,19 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U eventyay -d eventyay-db"
-          --health-interval=10s
+          --health-cmd="pg_isready -h 127.0.0.1 -U eventyay -d eventyay-db"
+          --health-interval=1s
           --health-timeout=5s
-          --health-retries=5
+          --health-retries=50
       redis:
         image: redis:7
         ports:
           - 6379:6379
         options: >-
           --health-cmd="redis-cli ping"
-          --health-interval=10s
+          --health-interval=1s
           --health-timeout=5s
-          --health-retries=5
+          --health-retries=50
     steps:
       - uses: actions/checkout@v7
 
@@ -116,43 +150,50 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install uv
-        run: pip install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: app/uv.lock
 
       - name: Sync dependencies (including test group)
         run: uv sync --directory app --group test
 
-      - name: Run database migrations
-        env:
-          EVY_POSTGRES_USER: eventyay
-          EVY_POSTGRES_PASSWORD: eventyay
-          EVY_POSTGRES_DB: eventyay-db
-          EVY_POSTGRES_HOST: localhost
-          EVY_POSTGRES_PORT: "5432"
-          EVY_REDIS_URL: redis://localhost:6379/0
-          EVY_SECRET_KEY: ci-test-secret-key
-          EVY_DEBUG: "true"
-        working-directory: app
-        run: uv run python manage.py migrate --noinput
+      - name: Prepare migrated test database
+        uses: ./.github/actions/migrated-test-db
+        with:
+          postgres-container: ${{ job.services.postgres.id }}
 
       - name: Run pytest
         env:
-          EVY_POSTGRES_USER: eventyay
-          EVY_POSTGRES_PASSWORD: eventyay
-          EVY_POSTGRES_DB: eventyay-db
-          EVY_POSTGRES_HOST: localhost
-          EVY_POSTGRES_PORT: "5432"
-          EVY_REDIS_URL: redis://localhost:6379/0
-          EVY_SECRET_KEY: ci-test-secret-key
-          EVY_DEBUG: "true"
-          EVY_RUNNING_ENVIRONMENT: testing
+          # Overrides the tests.tickets.settings default in pyproject.toml.
           DJANGO_SETTINGS_MODULE: eventyay.config.settings
         working-directory: app
-        run: uv run pytest tests/stable -v --tb=short
+        # Each shard has its own Postgres and Redis services. duration_based_chunks keeps
+        # files contiguous, so module-scoped fixtures are not rebuilt in several shards.
+        # --reuse-db keeps the database prepared above; Django still applies any
+        # migration missing from it.
+        run: >-
+          uv run pytest tests/stable -v --tb=short --durations=10 --reuse-db
+          --splits ${{ strategy.job-total }} --group ${{ matrix.group }}
+          --durations-path tests/stable/.test_durations
+
+  pytest-integration-result:
+    permissions: {}
+    name: Integration tests (pytest)
+    runs-on: ubuntu-latest
+    needs: pytest-integration
+    # A skipped check satisfies branch protection. Only queue a runner to
+    # report an unsuccessful matrix, and let superseded runs cancel cleanly.
+    if: ${{ !cancelled() && needs.pytest-integration.result != 'success' }}
+    steps:
+      - name: Report unsuccessful shards
+        run: |
+          echo "::error::Integration test matrix result was ${{ needs.pytest-integration.result }}"
+          exit 1
 
   backend-smoke:
     name: Backend smoke test (healthcheck)
     runs-on: ubuntu-latest
-    needs: python-uv-check
     services:
       postgres:
         image: postgres:16
@@ -163,19 +204,19 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U eventyay -d eventyay-db"
-          --health-interval=10s
+          --health-cmd="pg_isready -h 127.0.0.1 -U eventyay -d eventyay-db"
+          --health-interval=1s
           --health-timeout=5s
-          --health-retries=5
+          --health-retries=50
       redis:
         image: redis:7
         ports:
           - 6379:6379
         options: >-
           --health-cmd="redis-cli ping"
-          --health-interval=10s
+          --health-interval=1s
           --health-timeout=5s
-          --health-retries=5
+          --health-retries=50
     steps:
       - uses: actions/checkout@v7
 

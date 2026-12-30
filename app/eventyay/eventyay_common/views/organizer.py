@@ -4,21 +4,30 @@ from urllib.parse import urlencode
 from django.contrib import messages
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
-from django.db.models import Count, ManyToManyField
+from django.db.models import Count, ManyToManyField, Prefetch, Q
+from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect
+from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils.functional import cached_property
 from django.utils.http import url_has_allowed_host_and_scheme
+from django.utils.timezone import now
 from django.utils.translation import gettext_lazy as _
 from django.views.generic import ListView
 from django_scopes import scopes_disabled
 
-from eventyay.base.auth import get_auth_backends
 from eventyay.base.models import Organizer, Team
 from eventyay.base.models.auth import User
 from eventyay.base.models.organizer import TeamAPIToken, TeamInvite
-from eventyay.base.services.mail import SendMailException, mail
-from eventyay.base.services.teams import check_full_admin_limit, get_team_invitation_url, send_team_invitation_email
+from eventyay.base.services.organizer_creation import (
+    CORE_TEAM_LAST_MEMBER,
+    CORE_TEAM_MEMBERS_DENIED,
+    can_manage_team_members,
+    create_core_team,
+    lock_core_team_memberships,
+    removes_last_active_core_member,
+)
+from eventyay.base.services.teams import TeamInviteError, invite_to_team, resend_team_invite
 from eventyay.control.forms.filter import OrganizerFilterForm
 from eventyay.control.permissions import (
     OrganizerCreationPermissionMixin,
@@ -26,7 +35,7 @@ from eventyay.control.permissions import (
 )
 from eventyay.control.views import CreateView, PaginationMixin, UpdateView
 from eventyay.control.views.organizer import InviteForm, TokenForm
-from eventyay.helpers.urls import build_absolute_uri as build_global_uri
+from eventyay.eventyay_common.utils import api_token_created_message, suggest_team_api_token_name
 
 from ...control.forms.organizer_forms import OrganizerForm, OrganizerUpdateForm, TeamForm
 from ..video.traits_sync import sync_video_traits_for_team
@@ -87,35 +96,7 @@ class OrganizerCreate(OrganizerCreationPermissionMixin, CreateView):
         messages.success(self.request, _('New organizer is created.'))
         had_default = bool(self.request.user.get_default_organizer())
         response = super().form_valid(form)
-        team = Team.objects.create(
-            organizer=form.instance,
-            name=_('Core Organizing Team'),
-            all_events=True,
-            can_create_events=True,
-            can_change_teams=True,
-            can_manage_gift_cards=True,
-            can_change_organizer_settings=True,
-            can_change_event_settings=True,
-            can_change_config=True,
-            can_change_items=True,
-            can_view_orders=True,
-            can_change_orders=True,
-            can_manage_bank_transfers=True,
-            can_checkin_orders=True,
-            can_view_vouchers=True,
-            can_change_vouchers=True,
-            can_change_submissions=True,
-            is_reviewer=True,
-            can_change_exhibition_proposals=True,
-            is_exhibition_reviewer=True,
-            can_manage_social_media=True,
-            can_video_manage_content=True,
-            can_video_moderate=True,
-            can_video_manage_kiosks=True,
-            can_video_view_analytics=True,
-        )
-        # Trigger webhook in talk to create organiser in talk component
-        team.members.add(self.request.user)
+        create_core_team(form.instance, self.request.user)
         if form.cleaned_data.get('set_as_default') or not had_default:
             self.request.user.default_organizer = self.object
             self.request.user.save(update_fields=['default_organizer'])
@@ -206,8 +187,15 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
             # Iterate within scopes_disabled to avoid scope errors when accessing related objects
             with scopes_disabled():
                 ctx['teams'] = list(teams_qs)
+                accepted_by_team = self._accepted_invite_user_ids_by_team(ctx['teams'])
                 ctx['team_panels'] = [
-                    self._build_team_panel(team, selected_team_id, selected_panel) for team in ctx['teams']
+                    self._build_team_panel(
+                        team,
+                        selected_team_id,
+                        selected_panel,
+                        accepted_by_team.get(team.pk, frozenset()),
+                    )
+                    for team in ctx['teams']
                 ]
         else:
             ctx['teams'] = []
@@ -257,10 +245,22 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
                     self.request.organizer.teams.annotate(
                         memcount=Count('members', distinct=True),
                         eventcount=Count('limit_events', distinct=True),
-                        invcount=Count('invites', distinct=True),
+                        invcount=Count(
+                            'invites',
+                            filter=Q(
+                                invites__state=TeamInvite.State.PENDING,
+                                invites__expires__gt=now(),
+                            ),
+                            distinct=True,
+                        ),
                     )
-                    .prefetch_related('members', 'invites', 'tokens', 'limit_events')
-                    .order_by('name')
+                    .prefetch_related(
+                        'members',
+                        Prefetch('invites', queryset=TeamInvite.objects.order_by('pk')),
+                        'tokens',
+                        'limit_events',
+                    )
+                    .order_by('-is_core_team', 'name')
                 )
         return self._team_queryset
 
@@ -270,7 +270,19 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
         with scopes_disabled():
             return TeamForm(prefix='team-create', organizer=self.request.organizer)
 
-    def _build_team_panel(self, team, selected_team_id, selected_panel):
+    def _accepted_invite_user_ids_by_team(self, teams) -> dict[int, frozenset[int]]:
+        accepted: dict[int, set[int]] = {}
+        for team_id, user_id in TeamInvite.all_objects.filter(
+            team__in=teams,
+            state=TeamInvite.State.ACCEPTED,
+            user_id__isnull=False,
+        ).values_list('team_id', 'user_id'):
+            accepted.setdefault(team_id, set()).add(user_id)
+        return {team_id: frozenset(user_ids) for team_id, user_ids in accepted.items()}
+
+    def _build_team_panel(
+        self, team, selected_team_id, selected_panel, accepted_invite_user_ids: frozenset[int] = frozenset()
+    ):
         is_selected_team = str(team.pk) == str(selected_team_id) if selected_team_id else False
         open_panel = selected_panel if is_selected_team else None
         open_permissions = open_panel in (None, 'permissions') and is_selected_team
@@ -288,9 +300,13 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
         invite_form = override.get('invite_form') or InviteForm(
             prefix=self._invite_form_prefix(team),
         )
-        token_form = override.get('token_form') or TokenForm(
-            prefix=self._token_form_prefix(team),
-        )
+        token_form = override.get('token_form')
+        if token_form is None:
+            with scopes_disabled():
+                token_form = TokenForm(
+                    prefix=self._token_form_prefix(team),
+                    initial={'name': suggest_team_api_token_name(team)},
+                )
 
         return {
             'team': team,
@@ -299,6 +315,7 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
             'token_form': token_form,
             'members': team.members.all(),
             'invites': team.invites.all(),
+            'accepted_invite_user_ids': accepted_invite_user_ids,
             'tokens': team.active_tokens,
             'can_delete': self._can_delete_team(team),
             'is_permissions_open': open_permissions,
@@ -369,10 +386,96 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
 
     def _render_members_error(self, team_id, invite_form=None):
         """Helper to render team members section with errors."""
+        team = get_object_or_404(Team, pk=team_id, organizer=self.request.organizer)
+        if self._wants_team_panel_fragment():
+            return self._team_panel_fragment_response(
+                team,
+                panel='members',
+                message=_('Your changes could not be saved.'),
+                message_level='error',
+                invite_form=invite_form,
+            )
         self._set_panel_override(team_id, 'members')
         if invite_form is not None:
             self._set_team_override(team_id, invite_form=invite_form)
         return self._render_with_team_errors('permissions')
+
+    def _wants_team_panel_fragment(self):
+        return self.request.headers.get('X-Team-Panel-Update') == '1'
+
+    def _team_panel_fragment_response(
+        self,
+        team,
+        *,
+        panel='members',
+        message=None,
+        message_level='success',
+        created_token=None,
+        invite_form=None,
+        token_form=None,
+    ):
+        self._set_panel_override(team.pk, panel)
+        if invite_form is not None or token_form is not None:
+            self._set_team_override(
+                team.pk,
+                invite_form=invite_form,
+                token_form=token_form,
+            )
+        with scopes_disabled():
+            refreshed = self._get_team_queryset().filter(pk=team.pk).first()
+        if refreshed is None:
+            return JsonResponse({'error': 'team not found'}, status=404)
+        accepted = self._accepted_invite_user_ids_by_team([refreshed])
+        panel_data = self._build_team_panel(
+            refreshed,
+            str(team.pk),
+            panel,
+            accepted.get(refreshed.pk, frozenset()),
+        )
+        html = render_to_string(
+            'eventyay_common/organizers/teams/_team_panel.html',
+            {
+                'panel': panel_data,
+                'organizer': self.request.organizer,
+                'teams_return_next': self._validated_teams_return_next(
+                    self.request.POST.get('next') or self.request.GET.get('next')
+                ),
+            },
+            request=self.request,
+        )
+        payload = {'html': html, 'team_id': refreshed.pk}
+        if message:
+            payload['message'] = {'level': message_level, 'text': str(message)}
+        if created_token is not None:
+            payload['created_token'] = {'name': created_token.name, 'secret': created_token.token}
+        return JsonResponse(payload)
+
+    def _panel_response_or_redirect(
+        self,
+        team,
+        message,
+        *,
+        level='success',
+        redirect_panel=None,
+        invite_form=None,
+        token_form=None,
+    ):
+        if self._wants_team_panel_fragment():
+            return self._team_panel_fragment_response(
+                team,
+                panel='members',
+                message=message,
+                message_level=level,
+                invite_form=invite_form,
+                token_form=token_form,
+            )
+        if level == 'error':
+            messages.error(self.request, message)
+        else:
+            messages.success(self.request, message)
+        if redirect_panel == 'members':
+            return self._redirect_to_team_members_panel(team.pk)
+        return self._redirect_to_team_permissions(team.pk)
 
     def _handle_team_create(self):
         with scopes_disabled():
@@ -451,6 +554,10 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
     def _handle_team_members(self):
         team = self._get_team_from_post()
         self._forced_section = 'permissions'
+        if not can_manage_team_members(
+            team, user=self.request.user, session_key=self.request.session.session_key
+        ):
+            return self._panel_response_or_redirect(team, CORE_TEAM_MEMBERS_DENIED, level='error')
         invite_form_prefix = self._invite_form_prefix(team)
         prefixed_user_field = f'{invite_form_prefix}-user'
         invite_form = InviteForm(
@@ -470,15 +577,23 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
             elif f'{invite_form_prefix}-user' in post and invite_form.is_valid() and invite_form.has_changed():
                 return self._handle_add_member_or_invite(team, invite_form, post)
 
-        messages.error(self.request, _('Your changes could not be saved.'))
+        if not self._wants_team_panel_fragment():
+            messages.error(self.request, _('Your changes could not be saved.'))
         return self._render_members_error(team.pk, invite_form)
 
     def _handle_remove_member(self, team, post):
         """Handle removing a member from the team."""
+        if team.is_core_team:
+            lock_core_team_memberships(Team.objects.filter(pk=team.pk))
         try:
             user = team.members.get(pk=post.get('remove-member'))
         except (User.DoesNotExist, ValueError):
-            return self._redirect_to_team_permissions(team.pk)
+            return self._panel_response_or_redirect(team, _('Invalid member selected.'), level='error')
+
+        if removes_last_active_core_member(team, user):
+            return self._panel_response_or_redirect(
+                team, CORE_TEAM_LAST_MEMBER, level='error', redirect_panel='members'
+            )
 
         other_admin_teams = (
             self.request.organizer.teams.exclude(pk=team.pk)
@@ -486,14 +601,13 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
             .exists()
         )
         if not other_admin_teams and team.can_change_teams and team.members.count() == 1:
-            messages.error(
-                self.request,
-                _(
-                    'You cannot remove the last member from this team as no one would '
-                    'be left with the permission to change teams.'
-                ),
+            last_admin_msg = _(
+                'You cannot remove the last member from this team as no one would '
+                'be left with the permission to change teams.'
             )
-            return self._redirect_to_team_members_panel(team.pk)
+            return self._panel_response_or_redirect(
+                team, last_admin_msg, level='error', redirect_panel='members'
+            )
 
         team.members.remove(user)
         team.log_action(
@@ -502,16 +616,16 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
             data={'email': user.email, 'user': user.pk},
         )
         sync_video_traits_for_team(team, members=[user])
-        messages.success(self.request, _('The member has been removed from the team.'))
-        return self._redirect_to_team_permissions(team.pk)
+        return self._panel_response_or_redirect(team, _('The member has been removed from the team.'))
 
     def _handle_remove_invite(self, team, post):
         """Handle removing an invite."""
         try:
             invite = team.invites.get(pk=post.get('remove-invite'))
         except (TeamInvite.DoesNotExist, ValueError):
-            messages.error(self.request, _('Invalid invite selected.'))
-            return self._redirect_to_team_members_panel(team.pk)
+            return self._panel_response_or_redirect(
+                team, _('Invalid invite selected.'), level='error', redirect_panel='members'
+            )
 
         invite.delete()
         team.log_action(
@@ -519,105 +633,74 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
             user=self.request.user,
             data={'email': invite.email},
         )
-        messages.success(self.request, _('The invite has been revoked.'))
-        return self._redirect_to_team_permissions(team.pk)
+        return self._panel_response_or_redirect(team, _('The invite has been revoked.'))
 
     def _handle_resend_invite(self, team, post):
         """Handle resending an invite."""
         try:
             invite = team.invites.get(pk=post.get('resend-invite'))
         except (TeamInvite.DoesNotExist, ValueError):
-            messages.error(self.request, _('Invalid invite selected.'))
-            return self._redirect_to_team_members_panel(team.pk)
+            return self._panel_response_or_redirect(
+                team, _('Invalid invite selected.'), level='error', redirect_panel='members'
+            )
 
-        self._send_invite(invite)
-        team.log_action(
-            'eventyay.team.invite.resent',
-            user=self.request.user,
-            data={'email': invite.email},
-        )
-        messages.success(self.request, _('The invite has been resent.'))
-        return self._redirect_to_team_permissions(team.pk)
-
-    def _check_full_admin_limit(self, team, user=None, email=None):
-        decision = check_full_admin_limit(team, email=email, user=user)
-        if not decision.allowed:
-            messages.error(self.request, decision.message)
-            return False
-        return True
+        was_open = invite.is_open
+        try:
+            resend_team_invite(
+                invite,
+                locale=self.request.LANGUAGE_CODE,
+                log_kwargs={'user': self.request.user},
+            )
+        except TeamInviteError as e:
+            return self._panel_response_or_redirect(
+                team, str(e), level='error', redirect_panel='members'
+            )
+        if was_open:
+            success_msg = _('The invite has been resent.')
+        else:
+            success_msg = _('A new invitation has been sent. It is valid for 48 hours.')
+        return self._panel_response_or_redirect(team, success_msg)
 
     def _handle_add_member_or_invite(self, team, invite_form, post):
-        """Handle adding a member or creating an invite."""
+        """Invite someone to the team; they become a member once they accept."""
         try:
-            user = User.objects.get(email__iexact=invite_form.cleaned_data['user'])
-        except User.DoesNotExist:
-            return self._handle_create_invite(team, invite_form)
-
-        if team.members.filter(pk=user.pk).exists():
-            messages.error(
-                self.request,
-                _('This user already has permissions for this team.'),
-            )
-            return self._render_members_error(team.pk, invite_form)
-
-        if not self._check_full_admin_limit(team, user=user):
-            return self._render_members_error(team.pk, invite_form)
-
-        team.members.add(user)
-
-        team.log_action(
-            'eventyay.team.member.added',
-            user=self.request.user,
-            data={'email': user.email, 'user': user.pk},
-        )
-        sync_video_traits_for_team(team, members=[user])
-
-        transaction.on_commit(
-            lambda: send_team_invitation_email(
-                user=user,
-                organizer_name=self.request.organizer.name,
-                team_name=team.name,
-                url=get_team_invitation_url(team),
+            invite = invite_to_team(
+                team,
+                invite_form.cleaned_data['user'],
+                invited_by=self.request.user,
                 locale=self.request.LANGUAGE_CODE,
-                is_registered_user=True,
+                log_kwargs={'user': self.request.user},
             )
+        except TeamInviteError as e:
+            if self._wants_team_panel_fragment():
+                return self._team_panel_fragment_response(
+                    team,
+                    panel='members',
+                    message=str(e),
+                    message_level='error',
+                    invite_form=invite_form,
+                )
+            messages.error(self.request, str(e))
+            return self._render_members_error(team.pk, invite_form)
+
+        if invite.user_id:
+            success_msg = _('The invitation has been sent. The user will join the team once they accept it.')
+        else:
+            success_msg = _('The new member has been invited to the team.')
+        return self._panel_response_or_redirect(
+            team,
+            success_msg,
+            redirect_panel='members',
+            invite_form=InviteForm(prefix=self._invite_form_prefix(team)),
         )
-
-        messages.success(self.request, _('The new member has been added to the team.'))
-        return self._redirect_to_team_members_panel(team.pk)
-
-    def _handle_create_invite(self, team, invite_form):
-        """Handle creating an invite for a user that doesn't exist yet."""
-        if team.invites.filter(email__iexact=invite_form.cleaned_data['user']).exists():
-            messages.error(
-                self.request,
-                _('This user already has been invited for this team.'),
-            )
-            return self._render_members_error(team.pk, invite_form)
-
-        if 'native' not in get_auth_backends():
-            messages.error(
-                self.request,
-                _('Users need to have a eventyay account before they can be invited.'),
-            )
-            return self._render_members_error(team.pk, invite_form)
-
-        if not self._check_full_admin_limit(team, email=invite_form.cleaned_data['user']):
-            return self._render_members_error(team.pk, invite_form)
-
-        invite = team.invites.create(email=invite_form.cleaned_data['user'])
-        transaction.on_commit(lambda: self._send_invite(invite))
-        team.log_action(
-            'eventyay.team.invite.created',
-            user=self.request.user,
-            data={'email': invite_form.cleaned_data['user']},
-        )
-        messages.success(self.request, _('The new member has been invited to the team.'))
-        return self._redirect_to_team_members_panel(team.pk)
 
     def _handle_team_tokens(self):
         team = self._get_team_from_post()
         self._forced_section = 'permissions'
+        if not can_manage_team_members(
+            team, user=self.request.user, session_key=self.request.session.session_key
+        ):
+            return self._panel_response_or_redirect(team, CORE_TEAM_MEMBERS_DENIED, level='error')
         token_form_prefix = self._token_form_prefix(team)
         prefixed_name_field = f'{token_form_prefix}-name'
         token_form = TokenForm(
@@ -633,6 +716,14 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
             if prefixed_name_field in post and token_form.is_valid() and token_form.has_changed():
                 return self._handle_create_token(team, token_form)
 
+        if self._wants_team_panel_fragment():
+            return self._team_panel_fragment_response(
+                team,
+                panel='members',
+                message=_('Your changes could not be saved.'),
+                message_level='error',
+                token_form=token_form,
+            )
         messages.error(self.request, _('Your changes could not be saved.'))
         self._set_panel_override(team.pk, 'members')
         self._set_team_override(team.pk, token_form=token_form)
@@ -643,8 +734,9 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
         try:
             token = team.tokens.get(pk=post.get('remove-token'))
         except (TeamAPIToken.DoesNotExist, ValueError):
-            messages.error(self.request, _('Invalid token selected.'))
-            return self._redirect_to_team_members_panel(team.pk)
+            return self._panel_response_or_redirect(
+                team, _('Invalid token selected.'), level='error', redirect_panel='members'
+            )
 
         token.active = False
         token.save()
@@ -653,8 +745,7 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
             user=self.request.user,
             data={'name': token.name},
         )
-        messages.success(self.request, _('The token has been revoked.'))
-        return self._redirect_to_team_permissions(team.pk)
+        return self._panel_response_or_redirect(team, _('The token has been revoked.'))
 
     def _handle_create_token(self, team, token_form):
         """Handle creating a new token."""
@@ -664,40 +755,20 @@ class OrganizerTeamsView(UpdateView, OrganizerPermissionRequiredMixin):
             user=self.request.user,
             data={'name': token_form.cleaned_data['name'], 'id': token.pk},
         )
-        messages.success(
-            self.request,
-            _(
-                'A new API token has been created with the following secret: {}\n'
-                'Please copy this secret to a safe place. You will not be able to '
-                'view it again here.'
-            ).format(token.token),
-        )
+        created_msg = _('Your new API token has been created successfully.')
+        if self._wants_team_panel_fragment():
+            return self._team_panel_fragment_response(
+                team,
+                panel='members',
+                message=created_msg,
+                created_token=token,
+            )
+        messages.success(self.request, api_token_created_message(token))
         return self._redirect_to_team_permissions(team.pk)
 
-    def _send_invite(self, instance):
-        try:
-            mail(
-                instance.email,
-                _('eventyay account invitation'),
-                'pretixcontrol/email/invitation.txt',
-                {
-                    'user': self.request.user,
-                    'organizer': self.request.organizer.name,
-                    'team': instance.team.name,
-                    'url': build_global_uri('eventyay_common:auth.invite', kwargs={'token': instance.token}),
-                },
-                event=None,
-                locale=self.request.LANGUAGE_CODE,
-            )
-        except SendMailException as e:
-            logger.warning(
-                "Failed to send invitation email to %s for team '%s': %s",
-                instance.email,
-                instance.team.name,
-                str(e),
-            )
-
     def _can_delete_team(self, team: Team) -> bool:
+        if team.is_core_team:
+            return False
         return (
             self.request.organizer.teams.exclude(pk=team.pk)
             .filter(can_change_teams=True, members__isnull=False)

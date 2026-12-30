@@ -1,9 +1,9 @@
 import django_filters
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from django.shortcuts import get_object_or_404
 from django.utils.functional import cached_property
 from django_filters.rest_framework import DjangoFilterBackend, FilterSet
-from django_scopes import scopes_disabled
+from django_scopes import scope, scopes_disabled
 from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
@@ -27,6 +27,7 @@ from eventyay.base.models import (
     ProductAddOn,
     ProductBundle,
     ProductCategory,
+    ProductMetaValue,
     ProductVariation,
     Question,
     QuestionOption,
@@ -34,6 +35,7 @@ from eventyay.base.models import (
 )
 from eventyay.base.services.quotas import QuotaAvailability
 from eventyay.helpers.dicts import merge_dicts
+
 
 with scopes_disabled():
 
@@ -62,11 +64,14 @@ class ProductViewSet(ConditionalListView, viewsets.ModelViewSet):
     write_permission = 'can_change_items'
 
     def get_queryset(self):
-        return (
-            self.request.event.products.select_related('tax_rule')
-            .prefetch_related('variations', 'addons', 'bundles', 'meta_values')
-            .all()
+        queryset = self.request.event.products.select_related('tax_rule').prefetch_related(
+            'variations', 'addons', 'bundles'
         )
+        if self.action != 'list':
+            return queryset.prefetch_related('meta_values')
+
+        meta_values = ProductMetaValue.objects.select_related('property').defer('property__default', 'property__event')
+        return queryset.prefetch_related(Prefetch('meta_values', queryset=meta_values))
 
     def perform_create(self, serializer):
         serializer.save(event=self.request.event)
@@ -221,7 +226,8 @@ class ProductBundleViewSet(viewsets.ModelViewSet):
         return ctx
 
     def perform_create(self, serializer):
-        product = get_object_or_404(Product, pk=self.kwargs['product'], event=self.request.event)
+        """Create a new product bundle scoped to the base product."""
+        product = self.product
         serializer.save(base_product=product)
         product.log_action(
             'eventyay.event.product.bundles.added',
@@ -231,7 +237,8 @@ class ProductBundleViewSet(viewsets.ModelViewSet):
         )
 
     def perform_update(self, serializer):
-        serializer.save(event=self.request.event)
+        """Update an existing product bundle and record audit log."""
+        serializer.save()
         serializer.instance.base_product.log_action(
             'eventyay.event.product.bundles.changed',
             user=self.request.user,
@@ -390,7 +397,10 @@ class QuestionViewSet(ConditionalListView, viewsets.ModelViewSet):
     write_permission = 'can_change_items'
 
     def get_queryset(self):
-        return self.request.event.questions.prefetch_related('options').all()
+        queryset = self.request.event.questions.prefetch_related('options')
+        if self.action == 'list':
+            queryset = queryset.prefetch_related(Prefetch('products', queryset=Product.objects.only('pk')))
+        return queryset
 
     def perform_create(self, serializer):
         serializer.save(event=self.request.event)
@@ -505,7 +515,15 @@ class QuotaViewSet(ConditionalListView, viewsets.ModelViewSet):
     write_permission = 'can_change_items'
 
     def get_queryset(self):
-        return self.request.event.quotas.all()
+        queryset = self.request.event.quotas.all()
+        if self.action != 'list':
+            return queryset
+
+        with scope(event=self.request.event):
+            return queryset.prefetch_related(
+                Prefetch('products', queryset=Product.objects.only('pk')),
+                Prefetch('variations', queryset=ProductVariation.objects.only('pk')),
+            )
 
     def perform_create(self, serializer):
         serializer.save(event=self.request.event)

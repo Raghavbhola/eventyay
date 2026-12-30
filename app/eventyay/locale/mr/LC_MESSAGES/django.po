@@ -8,8 +8,9 @@ msgstr ""
 "Project-Id-Version: PACKAGE VERSION\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-08-26 20:35+0000\n"
-"PO-Revision-Date: 2026-08-27 18:12+0000\n"
-"Last-Translator: Mario Behling <mb@mariobehling.de>\n"
+"PO-Revision-Date: 2026-11-12 10:28+0000\n"
+"Last-Translator: Saksham Sirohi <saksham-"
+"sirohi@users.noreply.hosted.weblate.org>\n"
 "Language-Team: Marathi <https://hosted.weblate.org/projects/eventyay/"
 "eventyay/mr/>\n"
 "Language: mr\n"
@@ -17,7 +18,7 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=n != 1;\n"
-"X-Generator: Weblate 2026.9.dev0\n"
+"X-Generator: Weblate 2026.11.2.dev0\n"
 
 #: data/templates/exhibitors/exhibitor_info.html:3
 #: data/templates/exhibitors/exhibitor_info.html:5
@@ -30050,7 +30051,8 @@ msgstr ""
 #| "choose a different one."
 msgid ""
 "You already have an event with this short name. Please choose another one."
-msgstr "या ई-मेल पत्त्याशी संबंधित खाते आधीपासूनच आहे. कृपया वेगळा ई-मेल पत्ता निवडा."
+msgstr ""
+"या ई-मेल पत्त्याशी संबंधित खाते आधीपासूनच आहे. कृपया वेगळा ई-मेल पत्ता निवडा."
 
 #: eventyay/eventyay_common/forms/filters.py:62
 msgid "Search by session name"
@@ -30933,7 +30935,8 @@ msgstr "टॉक चाचणी मोड सक्षम करा"
 msgid ""
 "You must publish the event main page before enabling public test mode for "
 "tickets."
-msgstr "टेस्ट मोड सक्षम करण्यापूर्वी तिकिटे प्रकाशित व सेट अप केलेली असणे आवश्यक आहे."
+msgstr ""
+"टेस्ट मोड सक्षम करण्यापूर्वी तिकिटे प्रकाशित व सेट अप केलेली असणे आवश्यक आहे."
 
 #: eventyay/eventyay_common/templates/eventyay_common/event/includes/live_error_dialogs.html:66
 #, fuzzy
@@ -43966,3 +43969,98 @@ msgstr "आयोजक"
 
 #~ msgid "(Do not print badges)"
 #~ msgstr "(बॅज प्रिंट करू नका)"
+
+#: eventyay/person/forms/profile.py:307
+msgid "Use default profile photo"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:308
+msgid "Copy your account photo to this event when you save."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:321
+msgid "Save these as my default profile"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:323
+msgid ""
+"Updates your account defaults for future events. Existing event profiles are "
+"not changed."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:333
+msgid "This speaker does not require an email"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:334
+msgid "No account or invitation email will be created for this speaker."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:423
+msgid ""
+"A user with this email address exists but is not associated with this event. "
+"For privacy reasons, you cannot directly add them. Please ask them to submit "
+"a proposal or register first."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:445
+msgid "Failed to process image."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:473 eventyay/person/forms/profile.py:529
+msgid "Your speaker profile was removed and can no longer be edited."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:494
+msgid "Your account profile photo is unavailable."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:498
+msgid "Please provide a speaker photo!"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:681
+msgid ""
+"Your other default profile details were saved, but your speaker photo could "
+"not be copied to your account defaults. Please try saving again."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:785
+msgid "The default profile photo could not be copied. Please try again."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:807
+msgid "Speaker photo"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:808
+msgid "Speaker photo source"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:809
+msgid "Speaker photo license"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:945
+msgid "Readiness"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:947
+msgid "All states"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:950
+msgid "Missing biography"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:951
+msgid "Missing speaker photo"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:952
+msgid "Missing affiliation"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:953
+msgid "Without session"
+msgstr ""

@@ -1,3 +1,12 @@
+/* Reserve the scrollbar's space so the page width stays the same on short and long pages. */
+html {
+  scrollbar-gutter: stable;
+}
+
+html:has(#voucher-redemption) {
+  scrollbar-gutter: auto;
+}
+
 .presale-sticky-tabs-wrap {
   position: sticky;
   top: 0;

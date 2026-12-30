@@ -7,6 +7,7 @@ from urllib.parse import quote
 import webauthn
 from django.conf import settings
 from django.contrib import messages
+from django.db import DataError
 from django.db.models import Q
 from django.shortcuts import get_object_or_404, redirect
 from django.urls import reverse
@@ -60,11 +61,14 @@ class ReauthView(TemplateView):
         if 'webauthn_challenge' in self.request.session and r.startswith('{'):
             challenge = self.request.session['webauthn_challenge']
 
-            resp = json.loads(r)
             try:
+                resp = json.loads(r)
                 devices = [WebAuthnDevice.objects.get(user=self.request.user, credential_id=resp.get('id'))]
             except WebAuthnDevice.DoesNotExist:
                 devices = U2FDevice.objects.filter(user=self.request.user)
+            except (ValueError, RecursionError, DataError, WebAuthnDevice.MultipleObjectsReturned):
+                # The response can't be read or matched to one key, so treat it as a failed key.
+                devices = []
 
             for d in devices:
                 credential_current_sign_count = d.sign_count if isinstance(d, WebAuthnDevice) else 0
@@ -119,7 +123,6 @@ class ReauthView(TemplateView):
             return redirect(reverse('control:index'))
         else:
             log_event('core', 'auth.login', OUTCOME_FAILURE, error_code='2fa_failed', user_id=getattr(request.user, 'pk', None))
-            messages.error(request, _('The password you entered was invalid, please try again.'))
             return self.get(request, *args, **kwargs)
 
     def get(self, request, *args, **kwargs):
@@ -188,14 +191,14 @@ class StartStaffSession(StaffMemberRequiredMixin, RecentAuthenticationRequiredMi
 
 class StopStaffSession(StaffMemberRequiredMixin, View):
     def _end_staff_session(self, request):
-        session = StaffSession.objects.filter(
+        active_sessions = StaffSession.objects.filter(
             date_end__isnull=True,
             session_key=request.session.session_key,
             user=request.user,
-        ).first()
+        )
+        session = active_sessions.first()
         if session:
-            session.date_end = now()
-            session.save()
+            active_sessions.update(date_end=now())
 
         next_url = request.GET.get('next') or request.POST.get('next')
         if next_url and url_has_allowed_host_and_scheme(

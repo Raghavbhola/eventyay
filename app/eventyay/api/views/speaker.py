@@ -1,3 +1,4 @@
+from django.db.models import Q
 from django.utils.functional import cached_property
 from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import extend_schema, extend_schema_view
@@ -8,7 +9,7 @@ from rest_framework.views import APIView
 
 from eventyay.api.auth.permission import EventPermission
 from eventyay.api.documentation import build_expand_docs, build_search_docs
-from eventyay.api.mixins import PretalxViewSetMixin, prefetch_speaker_profiles
+from eventyay.api.mixins import EarlySpeakersReadMixin, PretalxViewSetMixin, prefetch_speaker_profiles
 from eventyay.api.serializers.legacy import (
     LegacySpeakerOrgaSerializer,
     LegacySpeakerReviewerSerializer,
@@ -23,6 +24,7 @@ from eventyay.api.versions import LEGACY
 from eventyay.base.i18n import language
 from eventyay.base.models.profile import SpeakerProfile
 from eventyay.base.services.talkimport import import_speaker_records
+from eventyay.talk_rules.agenda import early_public_speaker_profiles, early_public_submissions
 from eventyay.talk_rules.submission import (
     questions_for_user,
     speaker_profiles_for_user,
@@ -33,8 +35,22 @@ from eventyay.talk_rules.submission import (
 class SpeakerSearchFilter(filters.SearchFilter):
     def get_search_fields(self, view, request):
         if view.is_orga:
-            return ('user__fullname', 'user__email')
-        return ('user__fullname',)
+            return ('display_name', 'user__fullname', 'user__email')
+        return ('display_name',)
+
+    def filter_queryset(self, request, queryset, view):
+        if view.is_orga:
+            return super().filter_queryset(request, queryset, view)
+        # The public never gets removed profiles, with or without a search term.
+        queryset = queryset.filter(removed_at__isnull=True)
+        # Match the name the public sees: the event name, or the account name
+        # only where the event has none.
+        no_event_name = Q(display_name__isnull=True) | Q(display_name='')
+        for term in self.get_search_terms(request):
+            queryset = queryset.filter(
+                Q(display_name__icontains=term) | (no_event_name & Q(user__fullname__icontains=term))
+            )
+        return queryset
 
 
 class SpeakerImportRecordSerializer(serializers.Serializer):
@@ -115,6 +131,7 @@ class SpeakerImportView(APIView):
     ),
 )
 class SpeakerViewSet(
+    EarlySpeakersReadMixin,
     PretalxViewSetMixin,
     mixins.RetrieveModelMixin,
     mixins.UpdateModelMixin,
@@ -124,9 +141,10 @@ class SpeakerViewSet(
     serializer_class = SpeakerSerializer
     queryset = SpeakerProfile.objects.none()
     lookup_field = 'user__code__iexact'
-    search_fields = ('user__fullname', 'user__email')
+    search_fields = ('display_name', 'user__fullname', 'user__email')
     endpoint = 'speakers'
     allow_public_read = True
+    write_permission = 'can_change_submissions'
     filter_backends = (SpeakerSearchFilter, DjangoFilterBackend)
 
     def get_legacy_serializer_class(self):  # pragma: no cover
@@ -168,6 +186,8 @@ class SpeakerViewSet(
 
     @cached_property
     def submissions_for_user(self):
+        if self.is_early_public_read:
+            return early_public_submissions(self.event).select_related('event')
         return submissions_for_user(self.event, self.request.user).select_related('event')
 
     def get_serializer_context(self):
@@ -187,10 +207,13 @@ class SpeakerViewSet(
         if not self.event:
             # This is just during api doc creation
             return self.queryset
-        queryset = prefetch_speaker_profiles(
-            speaker_profiles_for_user(self.event, self.request.user, submissions=self.submissions_for_user),
-            self.event,
-        ).order_by('pk')
+        if self.is_early_public_read:
+            profiles = early_public_speaker_profiles(self.event)
+        else:
+            profiles = speaker_profiles_for_user(
+                self.event, self.request.user, submissions=self.submissions_for_user
+            )
+        queryset = prefetch_speaker_profiles(profiles, self.event).order_by('pk')
         if fields := self.check_expanded_fields(
             'answers.question',
             'answers.question.tracks',

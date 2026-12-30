@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Optional
@@ -7,6 +8,8 @@ from typing import Optional
 import jwt
 from django.conf import settings
 from django.http import HttpRequest
+from django.utils.html import format_html
+from django.utils.translation import gettext_lazy as _
 
 from eventyay.base.models import SubEvent
 
@@ -81,3 +84,35 @@ def get_subevent(request: HttpRequest) -> Optional[SubEvent]:
             logger.error('Error parsing subevent ID: %s', e)
 
     return None
+
+def suggest_team_api_token_name(team):
+    base = re.sub(r'\s+', '_', (team.name or '').strip()) or 'team'
+    existing_names = {name for name in team.active_tokens.values_list('name', flat=True) if name}
+    index = 1
+    while True:
+        suffix = f'_token{index}'
+        room = 190 - len(suffix)
+        candidate = f'{base[:room]}{suffix}' if room > 0 else suffix[-190:]
+        if candidate not in existing_names:
+            return candidate
+        index += 1
+
+
+def api_token_created_message(token):
+    """Success message for a new API token, with a copy button."""
+    token_html = format_html(
+        '<code>{token}</code> '
+        '<button type="button" class="btn btn-default btn-xs btn-clipboard btn-copy-confirm" '
+        'data-clipboard-text="{token}" title="{copy}" aria-label="{copy}">'
+        '<span class="fa fa-copy" aria-hidden="true"></span></button>',
+        token=token.token,
+        copy=_('Copy API token secret'),
+    )
+    return format_html(
+        _(
+            'A new API token has been created with the following secret: {}\n'
+            'Please copy this secret to a safe place. You will not be able to '
+            'view it again here.'
+        ),
+        token_html,
+    )

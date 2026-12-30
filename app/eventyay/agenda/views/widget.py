@@ -8,6 +8,7 @@ from django.contrib.auth.models import AnonymousUser
 from django.contrib.staticfiles import finders
 from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.templatetags.static import static
+from django.urls import reverse
 from django.views.decorators.gzip import gzip_page
 from django.views.decorators.http import condition
 from i18nfield.utils import I18nJSONEncoder
@@ -22,9 +23,11 @@ from eventyay.presale.style import (
     resolve_font,
 )
 from eventyay.talk_rules.agenda import (
+    accepted_sessions_publicly_visible,
     can_access_schedule_widget,
     can_view_wip_schedule,
     is_widget_visible,
+    schedule_exposes_slot_times,
     wip_preview_build_data,
 )
 from eventyay.agenda.views.utils import build_unavailable_widget_schedule_data
@@ -110,15 +113,16 @@ def parse_schedule_day(value):
         return None, True
 
 
-def schedule_talk_detail(schedule, talk_code, *, preview, include_featured_speaker_metadata):
+def schedule_talk_detail(schedule, talk_code, *, preview, include_featured_speaker_metadata, include_scheduled_slots=True):
     """Full public fields for one session. QR codes are a separate request."""
     data = schedule.build_data(
-        all_talks=not schedule.version,
+        all_talks=not schedule.version and preview,
         enrich=True,
         submission_codes={talk_code},
         include_featured_speaker_metadata=include_featured_speaker_metadata,
         include_qrcodes=False,
         respect_public_visibility=not preview,
+        include_scheduled_slots=include_scheduled_slots,
     )
     talk = next((item for item in data.get('talks') or [] if item.get('code') == talk_code), None)
     if talk is None:
@@ -191,6 +195,8 @@ def widget_data(request, organizer=None, event=None, version=None, **kwargs):
         schedule = event.schedules.filter(version__iexact=version).first()
 
     schedule = schedule or event.current_schedule
+    if not schedule and accepted_sessions_publicly_visible(event):
+        schedule = event.wip_schedule
     if not schedule:
         result = build_unavailable_widget_schedule_data(event)
         response = JsonResponse(result, encoder=I18nJSONEncoder)
@@ -200,14 +206,20 @@ def widget_data(request, organizer=None, event=None, version=None, **kwargs):
 
     enrich = request.GET.get('enrich') in {'1', 'true', 'True'}
     include_qrcodes = request.GET.get('qrcodes') in {'1', 'true', 'True'}
-    preview = wip_preview_build_data(request.user, event, schedule)
+    url_preview = version == 'wip'
+    show_slots = schedule_exposes_slot_times(request.user, event, schedule, preview=url_preview)
+    # External embeds may show a released timetable while the on-site schedule
+    # stays hidden. That flag does not apply to the public schedule page.
+    if not show_slots and not url_preview and schedule.version and is_widget_visible(request.user, event):
+        show_slots = True
     talk_code = (request.GET.get('talk') or '').strip()
     if talk_code:
         detail = schedule_talk_detail(
             schedule,
             talk_code,
-            preview=preview,
+            preview=url_preview,
             include_featured_speaker_metadata=are_featured_speakers_visible(AnonymousUser(), event),
+            include_scheduled_slots=show_slots,
         )
         if detail is None:
             raise Http404()
@@ -223,11 +235,12 @@ def widget_data(request, organizer=None, event=None, version=None, **kwargs):
         response['Access-Control-Allow-Origin'] = '*'
         return response
     result = schedule.build_data(
-        all_talks=not schedule.version,
+        all_talks=not schedule.version and url_preview,
         enrich=enrich,
         include_featured_speaker_metadata=are_featured_speakers_visible(AnonymousUser(), event),
         include_qrcodes=include_qrcodes and not compact,
-        respect_public_visibility=not preview,
+        respect_public_visibility=not url_preview,
+        include_scheduled_slots=show_slots,
         compact=compact,
         on_date=on_date if compact else None,
         view_timezone=(request.GET.get('tz') or '').strip() or None,
@@ -321,11 +334,14 @@ def widget_script(request, organizer=None, event=None, **kwargs):
     # IMPORTANT: this endpoint is typically embedded cross-origin. A relative /static/ URL would
     # resolve against the embedding page's origin, not ours. We therefore build an absolute URL
     # based on the current script's URL at runtime.
-    from django.urls import reverse
     if request.event:
         module_src = reverse('agenda:widget.schedule.chunk', kwargs={'organizer': request.organizer.slug, 'event': request.event.slug, 'filename': 'pretalx-schedule.js'})
     else:
         module_src = static(WIDGET_PATH)
+    etag = widget_js_etag(request)
+    if etag and etag != 'missing':
+        separator = '&' if '?' in module_src else '?'
+        module_src = f'{module_src}{separator}v={etag}'
 
     loader = (
         "(function(){"
@@ -344,14 +360,15 @@ def widget_script(request, organizer=None, event=None, **kwargs):
         "for(var j=0;j<drop.length;j++){style.removeProperty(drop[j]);}"
         "}"
         "function isolateScheduleElement(element){"
-        "if(!element||!element.parentNode||String(element.tagName)!=='PRETALX-SCHEDULE'){return;}"
+        "var tag=element&&element.tagName?String(element.tagName):'';"
+        "if(!element||!element.parentNode||(tag!=='PRETALX-SCHEDULE'&&tag!=='EVENTYAY-SCHEDULE')){return;}"
         "var rootNode=element.getRootNode?element.getRootNode():document;"
         "if(rootNode&&rootNode.host){return;}"
         "if(typeof document.createElement('eventyay-widget-host').attachShadow!=='function'){return;}"
         "var host=document.createElement('eventyay-widget-host');"
         "var shadow=host.attachShadow({mode:'open'});"
         "var reset=document.createElement('style');"
-        "reset.textContent=':host{display:block}pretalx-schedule{display:block;color:#0d0f10;background:#fff}';"
+        "reset.textContent=':host{display:block}pretalx-schedule,eventyay-schedule{display:block;color:#0d0f10;background:#fff}';"
         "shadow.appendChild(reset);"
         "keepScheduleStyle(element, host);"
         "element.parentNode.insertBefore(host,element);"
@@ -359,7 +376,7 @@ def widget_script(request, organizer=None, event=None, **kwargs):
         "}"
         "function isolateSchedules(root){"
         "if(!root||!root.querySelectorAll){return;}"
-        "var nodes=root.querySelectorAll('pretalx-schedule');"
+        "var nodes=root.querySelectorAll('pretalx-schedule, eventyay-schedule');"
         "for(var i=0;i<nodes.length;i++){isolateScheduleElement(nodes[i]);}"
         "}"
         "try{"
@@ -371,7 +388,7 @@ def widget_script(request, organizer=None, event=None, **kwargs):
         "for(var j=0;j<added.length;j++){"
         "var node=added[j];"
         "if(!node||node.nodeType!==1){continue;}"
-        "if(node.tagName==='PRETALX-SCHEDULE'){isolateScheduleElement(node);}"
+        "if(node.tagName==='PRETALX-SCHEDULE'||node.tagName==='EVENTYAY-SCHEDULE'){isolateScheduleElement(node);}"
         "else{isolateSchedules(node);}"
         "}"
         "}"
@@ -458,4 +475,5 @@ def event_css(request, organizer=None, event=None, **kwargs):
     response['Cache-Control'] = 'no-cache, no-store, must-revalidate'
     response['Pragma'] = 'no-cache'
     response['Expires'] = '0'
+    response['Access-Control-Allow-Origin'] = '*'
     return response

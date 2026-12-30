@@ -28,6 +28,7 @@ def test_submission_serializer(slot):
             "abstract",
             "description",
             "duration",
+            "duration_override",
             "slot_count",
             "do_not_record",
             "content_locale",
@@ -83,6 +84,7 @@ def test_submission_serializer_for_organiser(submission, orga_user, resource, ta
             "abstract",
             "description",
             "duration",
+            "duration_override",
             "slot_count",
             "do_not_record",
             "is_featured",
@@ -238,16 +240,6 @@ def test_can_only_see_public_talks(
             content["results"][0]["speakers"][0]["biography"]
             == speaker_user.event_profile(event).biography
         )
-
-
-@pytest.mark.django_db
-def test_can_only_see_public_talks_if_public_schedule(
-    client, slot, accepted_submission, rejected_submission, submission
-):
-    submission.event.feature_flags["show_schedule"] = False
-    submission.event.save()
-    response = client.get(submission.event.api_urls.submissions, follow=True)
-    assert response.status_code == 401
 
 
 @pytest.mark.django_db

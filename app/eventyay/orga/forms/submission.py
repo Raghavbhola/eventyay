@@ -2,6 +2,7 @@ import json
 
 from django import forms
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from django.utils.translation import gettext_lazy as _
 from django_scopes import scope
 from django_scopes.forms import SafeModelChoiceField, SafeModelMultipleChoiceField
@@ -13,6 +14,7 @@ from eventyay.base.services.etherpad import validate_etherpad_url
 from eventyay.base.settings import GlobalSettingsObject
 from eventyay.common.forms.fields import ImageField
 from eventyay.common.forms.mixins import QuestionFieldsMixin, ReadOnlyFlag, RequestRequire
+from eventyay.common.forms.other_choice import OtherChoiceField
 from eventyay.common.forms.renderers import InlineFormLabelRenderer, InlineFormRenderer
 from eventyay.common.forms.widgets import (
     EnhancedSelect,
@@ -133,8 +135,17 @@ class SubmissionForm(ReadOnlyFlag, RequestRequire, forms.ModelForm):
                 raise forms.ValidationError(_('Please enter a valid Etherpad URL.')) from exc
         return url
 
+    @transaction.atomic
     def save(self, *args, **kwargs):
-        if 'content_locale' not in self.fields:
+        """Save session edits and update draft timing when the effective duration changes."""
+        with scope(event=self.event):
+            if not self.is_creating and {'duration', 'submission_type', 'slot_count'}.intersection(self.changed_data):
+                type(self.event).objects.select_for_update(no_key=True).get(pk=self.event.pk)
+            if self.instance.pk:
+                self.instance.refresh_for_update(self.changed_data)
+                if 'tags' not in self.changed_data:
+                    self.cleaned_data.pop('tags', None)
+        if 'content_locale' not in self.fields and (self.is_creating or not self.instance.content_locale):
             self.instance.content_locale = (
                 self.event.content_locales[0] if self.event.content_locales else self.event.locale
             )
@@ -142,7 +153,9 @@ class SubmissionForm(ReadOnlyFlag, RequestRequire, forms.ModelForm):
         if self.is_creating:
             instance._set_state(self.cleaned_data['state'], force=True)
         else:
-            if 'duration' in self.changed_data:
+            if 'duration' in self.changed_data or (
+                'submission_type' in self.changed_data and instance.duration is None
+            ):
                 instance.update_duration()
             if 'track' in self.changed_data:
                 instance.update_review_scores()
@@ -265,6 +278,8 @@ def is_unanswered_speaker_question_value(field: forms.Field, value: object) -> b
     """
     if value is None or value is False or value == '':
         return True
+    if isinstance(field, OtherChoiceField):
+        field = field.choice_field
     if isinstance(field, forms.ModelMultipleChoiceField):
         return not value
     return False
@@ -343,6 +358,7 @@ class AddSpeakerForm(QuestionFieldsMixin, forms.Form):
             # CfP full name is always required.
             self.fields['name'].required = not self.draft_save
         email_key = self.add_prefix('email')
+        posted_email = (self.data.get(email_key) or '').strip()
         name_key = self.add_prefix('name')
         email_widget = self.fields['email'].widget
         if isinstance(email_widget, forms.Select) and self.is_bound and (email := self.data.get(email_key)):
@@ -364,20 +380,21 @@ class AddSpeakerForm(QuestionFieldsMixin, forms.Form):
             with scope(event=event):
                 existing_profile = (
                     SpeakerProfile.objects
-                    .filter(event=event, user__email__iexact=self.data[email_key])
+                    .filter(event=event, user__email__iexact=posted_email, removed_at__isnull=True)
                     .select_related('user')
                     .first()
                 )
-            if existing_profile and existing_profile.user.fullname:
+            existing_name = existing_profile.public_name if existing_profile else None
+            if existing_name:
                 self.data = self.data.copy()
-                self.data[name_key] = existing_profile.user.fullname
+                self.data[name_key] = existing_name
         if (
             'biography' in self.fields
             and self.fields['biography'].required
             and self.is_bound
-            and (email := self.data.get(email_key))
+            and posted_email
         ):
-            existing_user = User.objects.filter(email__iexact=email).first()
+            existing_user = User.objects.filter(email__iexact=posted_email).first()
             existing_profile = None
             if existing_user:
                 with scope(event=self.event):
@@ -404,19 +421,25 @@ class AddSpeakerForm(QuestionFieldsMixin, forms.Form):
             self.fields = {k: self.fields[k] for k in field_order}
 
         resolved_speaker = None
-        if self.is_bound and self.data.get(email_key) and event is not None:
-            email = self.data[email_key]
+        self.removed_speaker_id = None
+        no_email_key = self.add_prefix('no_email')
+        using_no_email = self.allow_no_email and forms.BooleanField(required=False).to_python(
+            self.data.get(no_email_key)
+        )
+        if not using_no_email and self.is_bound and posted_email and event is not None:
             with scope(event=event):
                 existing_profile = (
                     SpeakerProfile.objects
-                    .filter(event=event, user__email__iexact=email)
+                    .filter(event=event, user__email__iexact=posted_email)
                     .select_related('user')
                     .first()
                 )
             if existing_profile:
                 resolved_speaker = existing_profile.user
+                if existing_profile.removed_at:
+                    self.removed_speaker_id = existing_profile.user_id
 
-        if include_speaker_questions and event is not None:
+        if include_speaker_questions and event is not None and self.removed_speaker_id is None:
             self.inject_questions_into_fields(
                 target=TalkQuestionTarget.SPEAKER,
                 event=event,

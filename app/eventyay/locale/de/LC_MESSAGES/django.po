@@ -5,8 +5,9 @@ msgstr ""
 "Project-Id-Version: 1\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-08-26 20:35+0000\n"
-"PO-Revision-Date: 2026-09-02 04:04+0000\n"
-"Last-Translator: Andreas Kleinert <Andy.Kleinert@gmail.com>\n"
+"PO-Revision-Date: 2026-11-12 10:21+0000\n"
+"Last-Translator: Saksham Sirohi <saksham-"
+"sirohi@users.noreply.hosted.weblate.org>\n"
 "Language-Team: German <https://hosted.weblate.org/projects/eventyay/eventyay/"
 "de/>\n"
 "Language: de\n"
@@ -14,7 +15,7 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=n != 1;\n"
-"X-Generator: Weblate 2026.9.dev0\n"
+"X-Generator: Weblate 2026.11.2.dev0\n"
 "X-Poedit-Bookmarks: -1,-1,904,-1,-1,-1,-1,-1,-1,-1\n"
 
 #: data/templates/exhibitors/exhibitor_info.html:3
@@ -441,7 +442,7 @@ msgstr "Verstecken"
 #: eventyay/orga/templates/orga/submission/feedbacks_list.html:143
 #: eventyay/orga/templates/orga/submission/feedbacks_list.html:144
 msgid "Unban User"
-msgstr ""
+msgstr "Benutzersperre aufheben"
 
 #: eventyay/agenda/templates/agenda/includes/feedback_reply.html:59
 #: eventyay/agenda/templates/agenda/talk.html:165
@@ -469,7 +470,7 @@ msgstr "Antwort an"
 #: eventyay/agenda/templates/agenda/includes/feedback_reply.html:74
 #: eventyay/agenda/templates/agenda/talk.html:205
 msgid "replies"
-msgstr ""
+msgstr "Antworten"
 
 #: eventyay/agenda/templates/agenda/public_starred.html:39
 msgid "This page requires JavaScript to show the starred sessions."
@@ -539,11 +540,11 @@ msgstr "Eine Zahlung für diese Bestellung ist noch offen."
 
 #: eventyay/agenda/templates/agenda/talk.html:102
 msgid "Only attendees can leave comments on this session."
-msgstr ""
+msgstr "Nur Teilnehmer können Kommentare zu dieser Sitzung hinterlassen."
 
 #: eventyay/agenda/templates/agenda/talk.html:191
 msgid "Add a reply..."
-msgstr ""
+msgstr "Antwort hinzufügen ..."
 
 #: eventyay/agenda/templates/agenda/talk_review.html:17
 #: eventyay/base/models/submission.py:192
@@ -1166,7 +1167,7 @@ msgstr "Dieser Nutzer wurde anonymisiert."
 
 #: eventyay/agenda/views/talk.py:884
 msgid "Cannot unban an anonymous user."
-msgstr ""
+msgstr "Sperre für einen anonymen Nutzer kann nicht aufgehoben werden."
 
 #: eventyay/agenda/views/talk.py:886
 #, fuzzy
@@ -5947,7 +5948,7 @@ msgstr "Die Mail an den folgenden Benutzer konnte nicht versendet werden: {}"
 #: eventyay/control/forms/global_settings.py:113
 #: eventyay/orga/forms/email.py:21
 msgid "Gmail / Google Workspace API"
-msgstr ""
+msgstr "Gmail-/Google Workspace-API"
 
 #: eventyay/base/gmail/deps.py:20
 msgid ""
@@ -30137,6 +30138,10 @@ msgstr "Die Transaktion wurde zurückgebucht."
 msgid "Your input was invalid, please try again."
 msgstr "Die Eingabe war nicht korrekt, bitte erneut versuchen."
 
+#: eventyay/control/views/organizer_views/gift_card_view.py
+msgid "Please enter a value."
+msgstr "Bitte geben Sie einen Wert ein."
+
 #: eventyay/control/views/organizer_views/gift_card_view.py:174
 msgid "The manual transaction has been saved."
 msgstr "Die manuelle Transaktion wurde gespeichert."
@@ -33545,8 +33550,7 @@ msgstr "Ihre Veranstaltung wurde offline gestellt."
 #, fuzzy
 #| msgid "Please set up ticketing before publishing tickets."
 msgid "Please set up ticketing before changing ticket modes."
-msgstr ""
-"Bitte richten Sie das Ticketing ein, bevor Sie Tickets veröffentlichen."
+msgstr "Bitte richten Sie das Ticketing ein, bevor Sie Tickets veröffentlichen."
 
 #: eventyay/eventyay_common/views/event.py:1125
 msgid "Private test mode is now enabled for tickets."
@@ -48834,3 +48838,98 @@ msgstr "Veranstaltende"
 
 #~ msgid "Already have a %(event_name)s account?"
 #~ msgstr "Haben Sie bereits ein %(event_name)s Konto?"
+
+#: eventyay/person/forms/profile.py:307
+msgid "Use default profile photo"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:308
+msgid "Copy your account photo to this event when you save."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:321
+msgid "Save these as my default profile"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:323
+msgid ""
+"Updates your account defaults for future events. Existing event profiles are "
+"not changed."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:333
+msgid "This speaker does not require an email"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:334
+msgid "No account or invitation email will be created for this speaker."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:423
+msgid ""
+"A user with this email address exists but is not associated with this event. "
+"For privacy reasons, you cannot directly add them. Please ask them to submit "
+"a proposal or register first."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:445
+msgid "Failed to process image."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:473 eventyay/person/forms/profile.py:529
+msgid "Your speaker profile was removed and can no longer be edited."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:494
+msgid "Your account profile photo is unavailable."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:498
+msgid "Please provide a speaker photo!"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:681
+msgid ""
+"Your other default profile details were saved, but your speaker photo could "
+"not be copied to your account defaults. Please try saving again."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:785
+msgid "The default profile photo could not be copied. Please try again."
+msgstr ""
+
+#: eventyay/person/forms/profile.py:807
+msgid "Speaker photo"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:808
+msgid "Speaker photo source"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:809
+msgid "Speaker photo license"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:945
+msgid "Readiness"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:947
+msgid "All states"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:950
+msgid "Missing biography"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:951
+msgid "Missing speaker photo"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:952
+msgid "Missing affiliation"
+msgstr ""
+
+#: eventyay/person/forms/profile.py:953
+msgid "Without session"
+msgstr ""

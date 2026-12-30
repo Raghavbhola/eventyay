@@ -8,11 +8,12 @@ from i18nfield.rest_framework import I18nField
 from rest_flex_fields import is_expanded
 from rest_flex_fields.utils import split_levels
 from rest_framework import exceptions
+from rest_framework.permissions import SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework.serializers import ModelSerializer
 from rest_framework.settings import api_settings
 
-from eventyay.api.versions import get_api_version_from_request, get_serializer_by_version
+from eventyay.api.versions import LEGACY, get_api_version_from_request, get_serializer_by_version
 from eventyay.base.models import Answer, SpeakerProfile, User
 from eventyay.base.models.question import TalkQuestionTarget
 from eventyay.base.services.stale_cache import (
@@ -21,6 +22,8 @@ from eventyay.base.services.stale_cache import (
     api_locale_key,
     get_cached_catalog_list,
 )
+from eventyay.talk_rules.agenda import early_public_submissions, is_early_speakers_page_open
+from eventyay.talk_rules.submission import can_list_submissions
 
 
 class ApiVersionException(exceptions.APIException):
@@ -84,6 +87,63 @@ class PretalxViewSetMixin:
 
     def check_expanded_fields(self, *args):
         return [arg for arg in args if is_expanded(self.request, arg)]
+
+
+class EarlySpeakersReadMixin:
+    """Let the public early speaker and session pages load their public fields.
+
+    Applies to single objects only: lists keep following the public schedule.
+    Callers who may see non-public submission data keep their own querysets.
+    """
+
+    @cached_property
+    def is_early_public_read(self) -> bool:
+        return bool(
+            self.event
+            and self.action == 'retrieve'
+            and self.api_version != LEGACY
+            and not can_list_submissions(self.request, self.event)
+            and is_early_speakers_page_open(self.event)
+        )
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context['early_public_read'] = self.is_early_public_read
+        if self.is_early_public_read:
+            context['submissions'] = early_public_submissions(self.event).select_related('event')
+        return context
+
+
+class WriteRulesMixin:
+    """
+    Check write requests against the model's rules when the team permission alone is not enough.
+
+    Holders of ``rules_bypass_permission`` may use every write action. Everyone else may only use
+    the actions in ``write_rules``, and only if the model rule named there allows it: list actions
+    are checked against the event, detail actions against the object.
+    """
+
+    rules_bypass_permission = None
+    write_rules = {}
+
+    def bypasses_write_rules(self):
+        permission = self.rules_bypass_permission
+        return bool(permission) and permission in getattr(self.request, 'eventpermset', set())
+
+    def check_permissions(self, request):
+        super().check_permissions(request)
+        if request.method in SAFE_METHODS or self.bypasses_write_rules():
+            return
+        rule = self.write_rules.get(self.action)
+        if not rule or (not self.detail and not self.has_perm(rule, self.event)):
+            self.permission_denied(request)
+
+    def check_object_permissions(self, request, obj):
+        super().check_object_permissions(request, obj)
+        if request.method in SAFE_METHODS or self.bypasses_write_rules():
+            return
+        if not self.has_perm(self.write_rules[self.action], obj):
+            self.permission_denied(request)
 
 
 @extend_schema_field(
@@ -230,9 +290,12 @@ def prefetch_submission_speakers(queryset, event):
     )
 
 
-def prefetch_submission_relations(queryset, event, expanded_fields=()):
+def prefetch_submission_relations(queryset, event, expanded_fields=(), *, speaker_codes_only: bool = False):
     queryset = queryset.select_related('event', 'track', 'submission_type')
-    queryset = queryset.prefetch_related('speakers', 'slots')
+    speakers = 'speakers'
+    if speaker_codes_only:
+        speakers = Prefetch('speakers', queryset=User.objects.only('code'), to_attr='api_speakers')
+    queryset = queryset.prefetch_related(speakers, 'slots')
     expand = set(expanded_fields)
     if 'speakers.user' in expand:
         queryset = prefetch_submission_speakers(queryset, event)

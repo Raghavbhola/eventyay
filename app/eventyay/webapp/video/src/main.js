@@ -8,7 +8,7 @@ import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import { v4 as uuid } from 'uuid'
 import moment from 'lib/timetravelMoment'
 import router from 'router'
-import store from 'store'
+import store, { sanitizeLoginNextHash, setInitialLoginNextUrl } from 'store'
 import Scrollbars from 'components/Scrollbars'
 import LinkIconButton from 'components/link-icon-button'
 import MediaQueries from 'components/mixins/media-queries'
@@ -17,7 +17,7 @@ import scrollbarDirective from './components/directives/scrollbar'
 import 'styles/global.styl'
 import '@mdi/font/css/materialdesignicons.css'
 // import '@pretalx/schedule/style'
-import i18n, { init as i18nInit } from 'i18n'
+import i18n, { getRequestedLanguage, init as i18nInit } from 'i18n'
 import { emojiPlugin } from 'lib/emoji'
 import features from 'features'
 import config from 'config'
@@ -125,10 +125,18 @@ async function init({ token, inviteToken }) {
     }
   }
 
+  const initialHash = sanitizeLoginNextHash(location.hash)
+  setInitialLoginNextUrl(`${location.pathname}${location.search}${initialHash}`)
+
   // Ensure router's current route is set before mounting the app so that
   // named routes which depend on parent params (like `worldName`) can be
   // resolved when components (RouterLink) are rendered.
   await router.replace(relativePath).catch(() => {})
+  router.afterEach((to, from) => {
+    if (to.fullPath !== from.fullPath) {
+      setInitialLoginNextUrl(null)
+    }
+  })
 
   const route = router.resolve(relativePath)
   const anonymousRoomId = route?.name === 'standalone:anonymous' ? route?.params?.roomId : null
@@ -139,7 +147,7 @@ async function init({ token, inviteToken }) {
     console.error('[VUE] ', info, vm, error)
   }
 
-  store.commit('setUserLocale', i18n.language || i18n.resolvedLanguage || config.defaultLocale || config.locale || 'en')
+  store.commit('setUserLocale', getRequestedLanguage() || i18n.language || config.defaultLocale || config.locale || 'en')
   store.dispatch('updateUserTimezone', localStorage.userTimezone || moment.tz.guess())
 
   if (activeToken) {
@@ -173,7 +181,7 @@ async function init({ token, inviteToken }) {
   }
 
   // Handle kiosk mode
-  if (store.state.token && jwtDecode(store.state.token).traits?.includes?.('-kiosk')) {
+  if (store.state.token && tokenTraits.includes?.('-kiosk')) {
     store.watch(
       state => state.user,
       (user) => {

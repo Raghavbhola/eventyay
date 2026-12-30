@@ -1,8 +1,7 @@
 import json
 import mimetypes
 import os
-from decimal import Decimal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from django.conf import settings
 from django.contrib import messages
@@ -28,6 +27,7 @@ from eventyay.base.models import (
     Order,
     OrderPosition,
     QuestionAnswer,
+    Quota,
     SubEvent,
     Voucher,
 )
@@ -51,6 +51,7 @@ from eventyay.presale.views import (
 from eventyay.presale.views.event import (
     get_grouped_products,
     product_group_by_category,
+    product_is_free,
 )
 from eventyay.presale.views.robots import NoSearchIndexViewMixin
 
@@ -202,6 +203,8 @@ class CartActionMixin:
                     messages.error(self.request, str(e))
                     return
                 if product:
+                    if product.get('voucher') and self.request.POST.get('_voucher_row') == '1':
+                        product['fallback_if_exhausted'] = True
                     products.append(product)
 
         if len(products) == 0:
@@ -464,11 +467,32 @@ class CartAdd(EventViewMixin, CartActionMixin, AsyncAction, View):
                 separator = '&' if '?' in url else '?'
                 url += '{}cart_id={}'.format(separator, quote(cart_id, safe=''))
             return url
+        elif isinstance(value, dict) and value.get('info'):
+            next_url = self.request.GET.get('next', '')
+            if not is_safe_url(next_url, allowed_hosts=None):
+                return self.get_next_url()
+            redeem_url = eventreverse(self.request.event, 'presale:event.redeem', kwargs=kwargs.copy())
+            if urlsplit(next_url).path != urlsplit(redeem_url).path:
+                return self.get_next_url()
+            url = eventreverse(self.request.event, 'presale:event.index', kwargs=kwargs)
+            disclose_cart_id = (
+                'iframe' in self.request.GET or settings.SESSION_COOKIE_NAME not in self.request.COOKIES
+            ) and self.kwargs.get('cart_namespace')
+            if disclose_cart_id:
+                url += '?cart_id=' + quote(get_or_create_cart_id(self.request), safe='')
+            return url
         else:
             # Return to event page using 'next' parameter (original behavior)
             return self.get_next_url()
 
+    def get_success_message_level(self, value):
+        if isinstance(value, dict) and value.get('info'):
+            return messages.INFO
+        return messages.SUCCESS
+
     def get_success_message(self, value):
+        if isinstance(value, dict) and value.get('info'):
+            return value['info']
         if isinstance(value, dict) and value.get('warning'):
             return value['warning']
         return _('The products have been successfully added to your cart.')
@@ -575,34 +599,36 @@ class RedeemView(NoSearchIndexViewMixin, EventViewMixin, TemplateView):
         context['max_times'] = self.voucher.max_usages - self.voucher.redeemed
 
         # Fetch all products
-        products, display_add_to_cart = get_grouped_products(
+        products, _display_add_to_cart = get_grouped_products(
             self.request.event,
             self.subevent,
             voucher=self.voucher,
             channel=self.request.sales_channel.identifier,
         )
 
-        # Calculate how many options the user still has. If there is only one option, we can
-        # check the box right away ;)
+        # Count selectable options so a single buyable option can be pre-selected.
         context['options'] = sum(
-            [(len(product.available_variations) if product.has_variations else 1) for product in products]
+            sum(
+                1
+                for var in product.available_variations
+                if var.order_max > 0 and var.cached_availability[0] == Quota.AVAILABILITY_OK
+            )
+            if product.has_variations
+            else (1 if product.order_max > 0 and product.cached_availability[0] == Quota.AVAILABILITY_OK else 0)
+            for product in products
         )
 
-        context['allfree'] = all(
-            product.display_price.gross == Decimal('0.00') for product in products if not product.has_variations
-        ) and all(
-            all(var.display_price.gross == Decimal('0.00') for var in product.available_variations)
-            for product in products
-            if product.has_variations
-        )
+        context['allfree'] = bool(products) and all(product_is_free(p) for p in products)
 
         # Regroup those by category
         context['products_by_category'] = product_group_by_category(products)
 
+        context['ev'] = self.subevent or self.request.event
         context['subevent'] = self.subevent
         context['seating_available'] = self.request.event.settings.seating_choice and self.voucher.seating_available(
             self.subevent
         )
+        context['display_add_to_cart'] = context['options'] > 0 or context['seating_available']
 
         context['new_tab'] = (
             'require_cookie' in self.request.GET and settings.SESSION_COOKIE_NAME not in self.request.COOKIES

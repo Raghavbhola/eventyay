@@ -145,6 +145,12 @@ class BaseEditorView(EventPermissionRequiredMixin, TemplateView):
         if not isinstance(layout, list):
             raise ValueError(_('Invalid layout data was provided.'))
 
+        for obj in layout:
+            if isinstance(obj, dict) and 'flow_group' in obj:
+                flow_group = obj['flow_group']
+                if flow_group is not None and not isinstance(flow_group, str):
+                    raise ValueError(_('Invalid layout data was provided.'))
+
         return self._normalize_layout(layout)
 
     def _get_posted_layout_json(self):
@@ -255,9 +261,9 @@ class BaseEditorView(EventPermissionRequiredMixin, TemplateView):
             logger.exception('Failed to read background PDF for resize')
             return None, JsonResponse({'status': 'error', 'error': _BACKGROUND_PDF_READ_ERROR})
 
-        page.scale_to(width_mm * mm, height_mm * mm)
         writer = PdfWriter()
-        writer.add_page(page)
+        page = writer.add_page(page)
+        page.scale_to(width_mm * mm, height_mm * mm)
         buffer = BytesIO()
         writer.write(buffer)
         buffer.seek(0)

@@ -4,6 +4,7 @@ from django.db.models.deletion import ProtectedError
 from django_filters import rest_framework as filters
 from django_scopes import scope
 from drf_spectacular.utils import extend_schema, extend_schema_view
+from rest_flex_fields import WILDCARD_VALUES
 from rest_framework import exceptions, viewsets
 from rest_framework.permissions import SAFE_METHODS
 
@@ -17,9 +18,11 @@ from eventyay.api.serializers.question import (
     QuestionOrgaSerializer,
     QuestionSerializer,
 )
+from eventyay.api.versions import LEGACY
 from eventyay.base.models import SpeakerProfile
 from eventyay.base.models.question import Answer, AnswerOption, TalkQuestion, TalkQuestionVariant
 from eventyay.talk_rules.submission import questions_for_user
+
 
 OPTIONS_HELP = (
     "Please note that any update to the options field will delete the "
@@ -54,16 +57,29 @@ class QuestionViewSet(PretalxViewSetMixin, viewsets.ModelViewSet):
     filterset_fields = ("is_public", "is_visible_to_reviewers", "target", "variant")
     search_fields = ("question",)
     endpoint = "questions"
+    write_permission = "can_change_event_settings"
 
     def get_queryset(self):
         queryset = questions_for_user(self.request, self.event, self.request.user).select_related(
             "event"
         )
-        if fields := self.check_expanded_fields(
-            "tracks", "submission_types", "options"
-        ):
-            queryset = queryset.prefetch_related(*fields)
-        return queryset
+        relations = ("tracks", "submission_types", "options")
+        if self.action != "list":
+            return queryset.prefetch_related(*self.check_expanded_fields(*relations))
+        if self.api_version == LEGACY:
+            return queryset.prefetch_related("options")
+
+        # Even without expansion, lists serialize related IDs and organizers get nested options.
+        config = self.serializer_class(context={"request": self.request}).extra_flex_field_config
+        fields, _ = config["fields"]
+        omitted, nested_omits = config["omit"]
+        all_fields = not fields or any(value in fields for value in WILDCARD_VALUES or ())
+        included = [
+            name
+            for name in relations
+            if (all_fields or name in fields) and (name not in omitted or name in nested_omits)
+        ]
+        return queryset.prefetch_related(*included)
 
     def get_unversioned_serializer_class(self):
         if self.request.method not in SAFE_METHODS or self.has_perm("update"):
@@ -114,6 +130,7 @@ class AnswerOptionViewSet(PretalxViewSetMixin, viewsets.ModelViewSet):
     filterset_fields = ("question",)
     search_fields = ("answer",)
     endpoint = "question-options"
+    write_permission = "can_change_event_settings"
 
     def get_queryset(self):
         questions = questions_for_user(self.request, self.event, self.request.user)
@@ -200,6 +217,7 @@ class AnswerViewSet(PretalxViewSetMixin, viewsets.ModelViewSet):
     filterset_class = AnswerFilterSet
     search_fields = ("answer",)
     endpoint = "answers"
+    write_permission = "can_change_event_settings"
     permission_map = {
         "list": "submission.api_answer",
         "retrieve": "submission.api_answer",
@@ -227,6 +245,8 @@ class AnswerViewSet(PretalxViewSetMixin, viewsets.ModelViewSet):
                     queryset=profile_qs
                 )
             )
+        if self.action in ("update", "partial_update"):
+            queryset = queryset.select_for_update(of=("self",))
         question_fields = self.check_expanded_fields(
             "question.tracks", "question.submissions"
         )
@@ -242,9 +262,16 @@ class AnswerViewSet(PretalxViewSetMixin, viewsets.ModelViewSet):
             return AnswerCreateSerializer
         return self.serializer_class
 
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
+
+    @transaction.atomic
     def perform_create(self, serializer):
         # We don't want duplicate answers
         defaults = {"answer": serializer.validated_data["answer"]}
+        if "other_answer" in serializer.validated_data:
+            defaults["other_answer"] = serializer.validated_data["other_answer"]
         if "answer_file" in serializer.validated_data:
             defaults["answer_file"] = serializer.validated_data["answer_file"]
         answer, _ = Answer.objects.update_or_create(

@@ -1,14 +1,15 @@
 import datetime as dt
 import io
 import json
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import unquote, urlencode, urljoin, urlparse
 
 import vobject
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import SuspiciousFileOperation
 from django.core.files.storage import Storage
-from django.db.models import Q
+from django.db.models import F, Q, Value
+from django.db.models.functions import Coalesce, NullIf
 from django.http import FileResponse, Http404, HttpResponse, HttpResponseRedirect, JsonResponse
 from django.shortcuts import redirect
 from django.template.loader import get_template
@@ -53,20 +54,26 @@ from eventyay.common.views.mixins import (
 )
 from eventyay.talk_rules.agenda import (
     agenda_speaker_talks,
-    can_list_released_schedule_speakers,
+    can_open_speakers_page,
+    early_public_speaker_profiles,
+    is_early_speakers_page_open,
     is_speaker_viewable,
+    public_speaker_profile_order,
     should_hide_public_speaker_sessions,
+    speaker_may_show_pending_sessions,
 )
 
 
 def public_speaker_search_q(event, query: str) -> Q:
     """Search only public, this-event schedule data (name, public bio, visible titles)."""
-    search_q = Q(user__fullname__icontains=query)
+    search_q = Q(display_name__icontains=query) | (
+        (Q(display_name__isnull=True) | Q(display_name='')) & Q(user__fullname__icontains=query)
+    )
     _, include_biography = speaker_public_field_flags(event)
     if include_biography:
         search_q |= Q(biography__icontains=query)
     schedule = event.current_schedule
-    if schedule:
+    if schedule and not is_early_speakers_page_open(event):
         search_q |= Q(
             user__submissions__event=event,
             user__submissions__title__icontains=query,
@@ -126,24 +133,29 @@ class SpeakerList(EventPermissionRequired, Filterable, ListView):
         return super().render_to_response(context, **response_kwargs)
 
     def has_permission(self):
-        return can_list_released_schedule_speakers(self.request.user, self.request.event)
+        return can_open_speakers_page(self.request.user, self.request.event)
 
     def dispatch(self, request, *args, **kwargs):
         if is_public_speakers_list_empty(request):
             return redirect_to_presale_with_warning(request, _('No published speakers.'))
-        if not can_list_released_schedule_speakers(request.user, request.event):
+        if not can_open_speakers_page(request.user, request.event):
             return redirect_when_public_speakers_unavailable(request)
         return super().dispatch(request, *args, **kwargs)
 
     def get_queryset(self):
         event = self.request.event
-        qs = SpeakerProfile.objects.filter(user__in=event.speakers, event=event)
+        if is_early_speakers_page_open(event):
+            qs = early_public_speaker_profiles(event)
+        else:
+            # Removed profiles are not listed or searchable on public pages.
+            qs = SpeakerProfile.objects.filter(user__in=event.speakers, event=event, removed_at__isnull=True)
         qs = qs.select_related('user', 'event', 'event__organizer').prefetch_related('social_links')
         sort = self.request.GET.get('sort')
+        name = Coalesce(NullIf(F('display_name'), Value('')), F('user__fullname'))
         if sort == 'a-z':
-            qs = qs.order_by('user__fullname', 'pk')
+            qs = qs.order_by(name.asc(), 'pk')
         elif sort == 'z-a':
-            qs = qs.order_by('-user__fullname', 'pk')
+            qs = qs.order_by(name.desc(), 'pk')
         else:
             qs = qs.order_by('-is_featured', *speaker_profile_display_order())
         featured = (self.request.GET.get('featured') or '').lower()
@@ -159,7 +171,7 @@ class SpeakerList(EventPermissionRequired, Filterable, ListView):
         if query:
             qs = qs.filter(public_speaker_search_q(event, unquote(query)))
         schedule = event.current_schedule
-        if not schedule:
+        if not schedule or is_early_speakers_page_open(event):
             return qs
 
         tracks = self.request.GET.getlist('track')
@@ -188,8 +200,9 @@ class SpeakerList(EventPermissionRequired, Filterable, ListView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        meta = get_or_build_speakers_list_meta(self.request.event)
-        context['speakers_meta_json'] = escape_json_for_script(json.dumps(meta, cls=I18nJSONEncoder))
+        if self.request.GET.get('format') != 'json':
+            meta = get_or_build_speakers_list_meta(self.request.event)
+            context['speakers_meta_json'] = escape_json_for_script(json.dumps(meta, cls=I18nJSONEncoder))
         return context
 
 
@@ -213,7 +226,11 @@ class SpeakerView(PermissionRequired, TemplateView):
     def dispatch(self, request, *args, **kwargs):
         if not self.profile:
             raise Http404()
-        if not self.wip_preview and is_public_speakers_empty(request):
+        if (
+            not self.wip_preview
+            and not speaker_may_show_pending_sessions(request.user, request.event, self.kwargs['code'])
+            and is_public_speakers_empty(request)
+        ):
             return redirect_to_presale_with_warning(request, _('No published speakers.'))
         return super().dispatch(request, *args, **kwargs)
 
@@ -223,6 +240,7 @@ class SpeakerView(PermissionRequired, TemplateView):
         return (
             SpeakerProfile.objects.filter(event=self.request.event, user__code__iexact=self.kwargs['code'])
             .select_related('user', 'event', 'event__organizer')
+            .order_by(*public_speaker_profile_order())
             .first()
         )
 
@@ -287,7 +305,7 @@ class SpeakerRedirect(DetailView):
 
     def dispatch(self, request, **kwargs):
         speaker = self.get_object()
-        profile = speaker.profiles.filter(event=self.request.event).first()
+        profile = speaker.profiles.filter(event=self.request.event).order_by(*public_speaker_profile_order()).first()
         if profile and self.request.user.has_perm('base.view_speakerprofile', profile):
             return redirect(profile.urls.public.full())
         raise Http404()
@@ -302,7 +320,11 @@ class SpeakerTalksIcalView(PermissionRequired, DetailView):
         raise Http404()
 
     def get_object(self, queryset=None):
-        return SpeakerProfile.objects.filter(event=self.request.event, user__code__iexact=self.kwargs['code']).first()
+        return (
+            SpeakerProfile.objects.filter(event=self.request.event, user__code__iexact=self.kwargs['code'])
+            .order_by(*public_speaker_profile_order())
+            .first()
+        )
 
     def get(self, request, event, *args, **kwargs):
         speaker = self.get_object()
@@ -313,7 +335,7 @@ class SpeakerTalksIcalView(PermissionRequired, DetailView):
             request.user,
             speaker=speaker.user,
             wip_preview=getattr(self, 'wip_preview', False),
-        ).select_related('room', 'submission')
+        ).select_related('room', 'submission', 'submission__event__cfp')
         if not slots.exists():
             raise Http404()
         netloc = urlparse(settings.SITE_URL).netloc
@@ -321,11 +343,12 @@ class SpeakerTalksIcalView(PermissionRequired, DetailView):
         cal = vobject.iCalendar()
         cal.add('prodid').value = f'-//eventyay//{netloc}//{request.event.slug}//{speaker.code}'
 
+        show_abstract = getattr(request.event.cfp, 'public_abstract', True) if hasattr(request.event, 'cfp') else True
         for slot in slots:
-            slot.build_ical(cal)
+            slot.build_ical(cal, show_abstract=show_abstract)
 
         try:
-            speaker_name = Storage().get_valid_name(name=speaker.user.fullname or speaker.user.code)
+            speaker_name = Storage().get_valid_name(name=speaker.public_name or speaker.user.code)
         except SuspiciousFileOperation:
             speaker_name = Storage().get_valid_name(name=speaker.user.code)
         return HttpResponse(
@@ -346,6 +369,7 @@ class SpeakerTalksExportView(EventPermissionRequired, View):
         speaker = (
             SpeakerProfile.objects.filter(event=request.event, user__code__iexact=self.kwargs['code'])
             .select_related('user')
+            .order_by(*public_speaker_profile_order())
             .first()
         )
         if not speaker:
@@ -404,7 +428,7 @@ class SpeakerTalksExportView(EventPermissionRequired, View):
                     'persons': [
                         {
                             'code': p.code,
-                            'name': p.get_display_name(),
+                            'name': p.event_profile(event).get_display_name(),
                             'biography': localize_event_text(p.event_profile(event).biography)
                             if show_biography
                             else '',
@@ -454,6 +478,7 @@ class SpeakerTalksCalendarRedirectView(EventPermissionRequired, View):
         speaker = (
             SpeakerProfile.objects.filter(event=request.event, user__code__iexact=self.kwargs['code'])
             .select_related('user')
+            .order_by(*public_speaker_profile_order())
             .first()
         )
         if not speaker:
@@ -467,23 +492,43 @@ class SpeakerTalksCalendarRedirectView(EventPermissionRequired, View):
         if not slots.exists():
             raise Http404()
 
+        parsed_base = urlparse(get_base_url(request.event))
+        scheme = parsed_base.scheme or 'http'
+        base_url = f'{scheme}://{parsed_base.netloc}'
+        ical_url = urljoin(
+            base_url,
+            reverse(
+                'agenda:speaker.talks.ical',
+                kwargs={
+                    'organizer': request.event.organizer.slug,
+                    'event': event,
+                    'code': self.kwargs['code'],
+                },
+            ),
+        )
+
         if provider == 'google-calendar':
-            slot = slots.first()
-            return self.google_calendar_redirect(slot, request)
+            valid_slots = [s for s in slots if s.start and s.real_end]
+            if not valid_slots:
+                raise Http404()
+
+            talk_code = request.GET.get('talk') or request.GET.get('session')
+            if talk_code:
+                talk_slot = next(
+                    (s for s in valid_slots if s.submission.code.lower() == talk_code.lower()),
+                    None,
+                )
+                if not talk_slot:
+                    raise Http404()
+                return self.google_calendar_redirect(talk_slot, request)
+
+            if len(valid_slots) == 1:
+                return self.google_calendar_redirect(valid_slots[0], request)
+
+            google_url = f'https://calendar.google.com/calendar/r?{urlencode({"cid": ical_url.replace("https://", "http://")})}'
+            return HttpResponseRedirect(google_url)
+
         if provider == 'webcal':
-            parsed_base = urlparse(get_base_url(request.event))
-            base_url = f'{parsed_base.scheme}://{parsed_base.netloc}'
-            ical_url = urljoin(
-                base_url,
-                reverse(
-                    'agenda:speaker.talks.ical',
-                    kwargs={
-                        'organizer': request.event.organizer.slug,
-                        'event': event,
-                        'code': self.kwargs['code'],
-                    },
-                ),
-            )
             webcal_url = ical_url.replace('https://', 'webcal://').replace('http://', 'webcal://')
             response = HttpResponse(status=302)
             response['Location'] = webcal_url

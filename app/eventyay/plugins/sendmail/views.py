@@ -1,18 +1,23 @@
 import logging
+from urllib.parse import urlencode
 
 import nh3
 from django.conf import settings
 from django.contrib import messages
+from django.contrib.postgres.expressions import ArraySubquery
 from django.db import transaction
-from django.db.models import OuterRef, Q, Subquery
+from django.db.models import CharField, Count, OuterRef, Q, Subquery, Value
+from django.db.models.functions import Coalesce, NullIf, Trim
 from django.http import Http404, HttpResponseRedirect, JsonResponse
 from django.shortcuts import get_object_or_404, redirect
 from django.urls import reverse
 from django.utils.functional import cached_property
+from django.utils.html import escape
 from django.template.loader import render_to_string
 from django.utils.translation import gettext_lazy as _
 from django.utils.translation import ngettext_lazy
 from django.views.generic import CreateView, DeleteView, FormView, ListView, TemplateView, UpdateView, View
+from django_scopes import scope
 
 from eventyay.base.entitlements import check_entitlement, record_usage
 from eventyay.base.i18n import language
@@ -24,7 +29,13 @@ from eventyay.base.models.organizer import Organizer
 from eventyay.base.models.orders import OrderPosition
 from eventyay.base.operational_logging import OUTCOME_FAILURE, OUTCOME_SUCCESS, log_event
 from eventyay.base.services.mail import expand_email_variable_chips, mail
+from eventyay.base.services.teams import (
+    TEAM_INVITATION_MAIL_TEMPLATES,
+    get_team_invitation_mail_template,
+    preview_team_invitation_mail,
+)
 from eventyay.base.templatetags.rich_text import (
+    TEAM_EMAIL_PREVIEW_CONTEXT,
     build_email_preview_context,
     compile_email_body,
 )
@@ -32,6 +43,7 @@ from eventyay.common.mail import get_reply_to_address
 from eventyay.control.permissions import EventPermissionRequiredMixin, event_permission_required
 from eventyay.control.views.event import EventSettingsFormView, EventSettingsViewMixin
 from eventyay.helpers.timezone import format_scheduled_datetime, format_timezone_name
+from eventyay.helpers.placeholders import escape_stray_braces
 from eventyay.plugins.sendmail.forms import EmailQueueEditForm
 from eventyay.plugins.sendmail.mixins import (
     CopyDraftMixin,
@@ -53,41 +65,80 @@ from .forms import (
 
 logger = logging.getLogger(__name__)
 
+
+def preview_validation_error(form) -> JsonResponse:
+    # mail-preview.js inserts these as HTML, and messages can echo user input such as an invalid placeholder.
+    errors = {}
+    for name, field_errors in form.errors.items():
+        field = form.fields.get(name)
+        label = field.label if field and field.label else name
+        errors[str(escape(label))] = [str(escape(error)) for error in field_errors]
+    return JsonResponse({'success': False, 'error': True, 'errors': errors}, status=400)
+
+
 @event_permission_required('can_change_orders')
 def attendees_select2(request, **kwargs):
-    query = request.GET.get('query', '')
+    query = request.GET.get('query', '').strip()
     try:
-        page = int(request.GET.get('page', '1'))
+        page = max(int(request.GET.get('page', '1')), 1)
     except ValueError:
         page = 1
 
-    qs = OrderPosition.objects.filter(
-        order__event=request.event,
-        canceled=False
-    ).select_related('order')
-
-    if query:
-        qs = qs.filter(
-            Q(attendee_name_cached__icontains=query) |
-            Q(attendee_email__icontains=query) |
-            Q(order__code__icontains=query)
+    with scope(event=request.event):
+        positions = OrderPosition.objects.filter(
+            order__event=request.event,
+            canceled=False
         )
 
-    qs = qs.order_by('attendee_name_cached', 'order__code')
-
-    total = qs.count()
-    pagesize = 20
-    offset = (page - 1) * pagesize
+        # A buyer email is a fallback recipient only for positions without
+        # their own attendee address.
+        matching_positions = positions.annotate(
+            stripped_attendee_email=Coalesce(
+                Trim('attendee_email'),
+                Value('', output_field=CharField()),
+                output_field=CharField(),
+            ),
+            effective_email=Coalesce(
+                NullIf(Trim('attendee_email'), Value('')),
+                NullIf(Trim('order__email'), Value('')),
+                Value('', output_field=CharField()),
+                output_field=CharField(),
+            )
+        ).exclude(effective_email='')
+        if query:
+            buyer_email_matches = Q(order__email__icontains=query, stripped_attendee_email='')
+            matching_positions = matching_positions.filter(
+                Q(attendee_name_cached__icontains=query) |
+                Q(attendee_email__icontains=query) |
+                buyer_email_matches |
+                Q(order__code__icontains=query)
+            )
+        matching_positions = matching_positions.select_related('order', 'product', 'variation').order_by(
+            'attendee_name_cached', 'order__code', 'pk'
+        )
+        pagesize = 20
+        offset = (page - 1) * pagesize
+        page_positions = list(matching_positions[offset : offset + pagesize + 1])
+        more = len(page_positions) > pagesize
+        results = []
+        for op in page_positions[:pagesize]:
+            email = (op.attendee_email or '').strip() or (op.order.email or '').strip()
+            name = op.attendee_name_cached or ''
+            ticket_type = str(op.product)
+            if op.variation:
+                ticket_type += f' - {op.variation}'
+            results.append({
+                'id': op.pk,
+                'text': f'{email or op.order.code} ({op.order.code})',
+                'attendee_name': name,
+                'email': email,
+                'order_code': op.order.code,
+                'ticket_type': ticket_type,
+            })
 
     doc = {
-        'results': [
-            {
-                'id': op.pk,
-                'text': f"{op.attendee_name_cached or op.attendee_email or op.order.code} ({op.order.code})",
-            }
-            for op in qs[offset : offset + pagesize]
-        ],
-        'pagination': {'more': total >= (offset + pagesize)},
+        'results': results,
+        'pagination': {'more': more},
     }
     return JsonResponse(doc)
 
@@ -219,7 +270,7 @@ class SenderView(EventPermissionRequiredMixin, CopyDraftMixin, BulkReplyToMixin,
 
     def form_invalid(self, form):
         if self.request.POST.get('action') == 'preview' and self.request.headers.get('x-requested-with') == 'XMLHttpRequest':
-            return JsonResponse({'success': False, 'error': True}, status=400)
+            return preview_validation_error(form)
         return super().form_invalid(form)
 
     def form_valid(self, form):
@@ -300,7 +351,7 @@ class SenderView(EventPermissionRequiredMixin, CopyDraftMixin, BulkReplyToMixin,
                     subject = nh3.clean(subject_val.localize(l), tags=set()) if subject_val else ''
                     if not subject.strip():
                         subject = str(_('Example Subject for {event_name}'))
-                    preview_subject = nh3.clean(subject.format_map(context_dict), tags=set())
+                    preview_subject = nh3.clean(escape_stray_braces(subject).format_map(context_dict), tags=set())
                     text_val = form.cleaned_data.get('text')
                     message = text_val.localize(l) if text_val else ''
                     if not str(message).strip():
@@ -312,7 +363,7 @@ class SenderView(EventPermissionRequiredMixin, CopyDraftMixin, BulkReplyToMixin,
                             )
                         )
                     message_preview = expand_email_variable_chips(
-                        message.format_map(context_dict), dict(context_dict)
+                        escape_stray_braces(message).format_map(context_dict), dict(context_dict)
                     )
                     preview_text = compile_email_body(message_preview)
 
@@ -568,6 +619,21 @@ class MailTemplatesView(EventPermissionRequiredMixin, TemplateView):
             event=self.request.event
         ).select_related('event__organizer')
         context['system_templates'] = self.get_system_templates()
+        context['team_templates'] = [
+            {
+                'label': template['name'],
+                'subject': str(template['subject']),
+                'view_url': reverse(
+                    'control:event.mail.templates.team',
+                    kwargs={
+                        'organizer': self.request.event.organizer.slug,
+                        'event': self.request.event.slug,
+                        'template_key': template['key'],
+                    },
+                ),
+            }
+            for template in TEAM_INVITATION_MAIL_TEMPLATES
+        ]
         context['can_manage_custom_templates'] = self.request.user.has_event_permission(
             self.request.organizer,
             self.request.event,
@@ -641,6 +707,36 @@ class MailSystemTemplateUpdateView(EventSettingsViewMixin, EventSettingsFormView
                 },
             )
         )
+
+
+class TeamInvitationMailTemplateView(EventPermissionRequiredMixin, TemplateView):
+    """Read-only view of an automated team invitation email, with an example preview."""
+
+    template_name = 'pretixplugins/sendmail/mail_template_team_detail.html'
+    permission = 'can_change_orders'
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        template = get_team_invitation_mail_template(self.kwargs.get('template_key'))
+        if template is None:
+            raise Http404(_('Unknown email template.'))
+        event = self.request.event
+        preview_subject, preview_text = preview_team_invitation_mail(
+            template,
+            event_name=str(event.name),
+            organizer_name=str(event.organizer.name),
+        )
+        context.update(
+            {
+                'template_label': template['name'],
+                'template_trigger': template['trigger'],
+                'template_subject': str(template['subject']),
+                'template_text': str(template['text']),
+                'preview_subject': preview_subject,
+                'preview_text': preview_text,
+            }
+        )
+        return context
 
 
 class TicketMailTemplateMixin:
@@ -764,9 +860,14 @@ class OutboxListView(EventPermissionRequiredMixin, QueryFilterOrderingMixin, Lis
     template_name = 'pretixplugins/sendmail/outbox_list.html'
     permission_required = 'can_change_orders'
     paginate_by = 25
+    show_recipient_previews = True
+
+    @property
+    def is_ajax(self) -> bool:
+        return self.request.headers.get('X-Requested-With') == 'XMLHttpRequest'
 
     def get_template_names(self):
-        if self.request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+        if self.is_ajax:
             return ['pretixplugins/sendmail/outbox_list_content.html']
         return super().get_template_names()
 
@@ -783,6 +884,9 @@ class OutboxListView(EventPermissionRequiredMixin, QueryFilterOrderingMixin, Lis
         ctx['current_ordering'] = ordering
         ctx['query'] = query
         ctx['pending_mail_count'] = ctx['paginator'].count
+
+        if not self.show_recipient_previews:
+            return ctx
 
         MAX_ERRORS_TO_SHOW = 2
         for mail in ctx['mails']:
@@ -813,23 +917,36 @@ class OutboxListView(EventPermissionRequiredMixin, QueryFilterOrderingMixin, Lis
 class DraftsListView(OutboxListView):
     template_name = 'pretixplugins/sendmail/draft_list.html'
 
-    def get_queryset(self):
-        first_recipient_email = EmailQueueToUser.objects.filter(
-            mail=OuterRef('pk')
-        ).order_by('id').values('email')[:1]
+    @property
+    def show_recipient_previews(self) -> bool:
+        return self.is_ajax
 
-        base_qs = self.model.objects.filter(
-            event=self.request.event,
-            sent_at__isnull=True,
-            is_draft=True
-        ).select_related('event', 'user').prefetch_related('recipients').annotate(
-            first_recipient_email=Subquery(first_recipient_email)
+    def get_queryset(self):
+        first_recipient_email = Subquery(
+            EmailQueueToUser.objects.filter(mail=OuterRef('pk')).order_by('id').values('email')[:1]
         )
+        base_qs = self.request.event.email_queue.filter(sent_at__isnull=True, is_draft=True)
+        if self.show_recipient_previews:
+            base_qs = base_qs.select_related('event', 'user').prefetch_related('recipients').annotate(
+                first_recipient_email=first_recipient_email
+            )
+        else:
+            base_qs = base_qs.alias(first_recipient_email=first_recipient_email)
 
         return self.get_filtered_queryset(base_qs)
 
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
+        if not self.show_recipient_previews:
+            # Count outside the search join so matching one address still gives the full draft total.
+            counts = dict(
+                EmailQueueToUser.objects.filter(mail_id__in=[draft.pk for draft in ctx['mails']])
+                .values_list('mail_id')
+                .annotate(total=Count('*'))
+            )
+            for draft in ctx['mails']:
+                draft.recipient_total = counts.get(draft.pk, 0)
+
         ctx['pending_mail_count'] = self.request.event.email_queue.filter(
             sent_at__isnull=True, is_draft=True
         ).count()
@@ -949,7 +1066,7 @@ class EditEmailQueueView(EventPermissionRequiredMixin, UpdateView):
 
     def form_invalid(self, form):
         if self.request.POST.get('action') == 'preview' and self.request.headers.get('x-requested-with') == 'XMLHttpRequest':
-            return JsonResponse({'success': False, 'error': True}, status=400)
+            return preview_validation_error(form)
         messages.error(self.request, _('We could not save the email. See below for details.'))
         return super().form_invalid(form)
 
@@ -992,7 +1109,7 @@ class EditEmailQueueView(EventPermissionRequiredMixin, UpdateView):
                         subject_text = str(_('Example Subject for {event_name}'))
                     try:
                         subject_preview = nh3.clean(
-                            subject_text.format_map(context_dict),
+                            escape_stray_braces(subject_text).format_map(context_dict),
                             tags=set(),
                         )
                     except KeyError as e:
@@ -1004,7 +1121,7 @@ class EditEmailQueueView(EventPermissionRequiredMixin, UpdateView):
                         message_text = str(sample_body)
                     try:
                         message_preview = expand_email_variable_chips(
-                            message_text.format_map(context_dict),
+                            escape_stray_braces(message_text).format_map(context_dict),
                             dict(context_dict),
                         )
                     except KeyError as e:
@@ -1199,18 +1316,15 @@ class SentMailView(EventPermissionRequiredMixin, QueryFilterOrderingMixin, ListV
     paginate_by = 25
 
     def get_queryset(self):
-        first_recipient_email = EmailQueueToUser.objects.filter(
-            mail=OuterRef('pk')
-        ).order_by('pk').values('email')[:1]
-
-        base_qs = self.model.objects.filter(
-            event=self.request.event,
-            sent_at__isnull=False
-        ).select_related('event', 'user').prefetch_related('recipients').annotate(
-            first_recipient_email=Subquery(first_recipient_email)
-        )
-
-        return self.get_filtered_queryset(base_qs)
+        with scope(event=self.request.event):
+            recipient_emails = EmailQueueToUser.objects.filter(mail=OuterRef('pk')).order_by('pk').values('email')
+            base_qs = (
+                self.model.objects.filter(event=self.request.event, sent_at__isnull=False)
+                .select_related('event', 'user')
+                .alias(first_recipient_email=Subquery(recipient_emails[:1]))
+                .annotate(recipient_preview=ArraySubquery(recipient_emails[:3]))
+            )
+            return self.get_filtered_queryset(base_qs)
 
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
@@ -1225,12 +1339,6 @@ class SentMailView(EventPermissionRequiredMixin, QueryFilterOrderingMixin, ListV
         ]
         ctx['current_ordering'] = ordering
         ctx['query'] = query
-
-        MAX_RECIPIENTS_TO_SHOW = 3
-        for mail in ctx['mails']:
-            users = EmailQueueToUser.objects.filter(mail=mail).order_by('pk')[:MAX_RECIPIENTS_TO_SHOW]
-            mail.recipient_preview = [u.email or u.user_display or u.order_code for u in users]
-            mail.recipient_total = EmailQueueToUser.objects.filter(mail=mail).count()
 
         return ctx
 
@@ -1261,6 +1369,11 @@ class ComposeTeamsMail(EventPermissionRequiredMixin, CopyDraftMixin, BulkReplyTo
         ctx['draft_id'] = getattr(self, 'draft_id', self.request.POST.get('draft_id', None))
         ctx['recipient_count'] = getattr(self, 'recipient_count', 0)
         ctx['is_draft'] = bool(ctx['draft_id'])
+        preview_url = reverse(
+            'control:event.editor.email.preview',
+            kwargs={'organizer': self.request.event.organizer.slug, 'event': self.request.event.slug},
+        )
+        ctx['email_preview_url'] = f'{preview_url}?{urlencode({"context": TEAM_EMAIL_PREVIEW_CONTEXT})}'
         return ctx
 
     def post(self, request, *args, **kwargs):
@@ -1277,7 +1390,7 @@ class ComposeTeamsMail(EventPermissionRequiredMixin, CopyDraftMixin, BulkReplyTo
 
     def form_invalid(self, form):
         if self.request.POST.get('action') == 'preview' and self.request.headers.get('x-requested-with') == 'XMLHttpRequest':
-            return JsonResponse({'success': False, 'error': True}, status=400)
+            return preview_validation_error(form)
         messages.error(self.request, _('We could not save the email. See below for details.'))
         return super().form_invalid(form)
 
@@ -1341,7 +1454,7 @@ class ComposeTeamsMail(EventPermissionRequiredMixin, CopyDraftMixin, BulkReplyTo
                     subject_text = str(_('Example Subject for {event_name}'))
                 try:
                     subject_preview = nh3.clean(
-                        subject_text.format_map(context_dict),
+                        escape_stray_braces(subject_text).format_map(context_dict),
                         tags=set(),
                     )
                 except KeyError as e:
@@ -1359,7 +1472,7 @@ class ComposeTeamsMail(EventPermissionRequiredMixin, CopyDraftMixin, BulkReplyTo
                     )
                 try:
                     message_preview = expand_email_variable_chips(
-                        message_text.format_map(context_dict),
+                        escape_stray_braces(message_text).format_map(context_dict),
                         dict(context_dict),
                     )
                 except KeyError as e:

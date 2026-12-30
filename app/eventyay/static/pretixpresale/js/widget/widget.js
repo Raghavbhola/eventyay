@@ -1342,9 +1342,10 @@ var widgetComponentOptions = {
     },
     computed: {
         classObject: function () {
-            o = {'pretix-widget': true};
+            var o = {'pretix-widget': true, 'eventyay-widget': true};
             if (this.mobile) {
                 o['pretix-widget-mobile'] = true;
+                o['eventyay-widget-mobile'] = true;
             }
             return o;
         }
@@ -1621,13 +1622,17 @@ var shared_root_computed = {
 };
 
 function widgetStylesheetUrl(targetUrl) {
-    if (!targetUrl) {
+    if (!targetUrl || !URL.canParse(targetUrl, document.baseURI)) {
         return '';
     }
-    if (targetUrl.charAt(targetUrl.length - 1) !== '/') {
-        targetUrl += '/';
+    var url = new URL(targetUrl, document.baseURI);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+        return '';
     }
-    return targetUrl + 'widget/v1.css';
+    url.pathname = url.pathname.replace(/\/?$/, '/') + 'widget/v1.css';
+    url.search = '';
+    url.hash = '';
+    return url.href;
 }
 
 // Other scripts on the host page select pretix-widget / .pretix-widget and can
@@ -1652,7 +1657,7 @@ function isolateWidgetElement(element, targetUrl) {
         shadow.appendChild(link);
     }
     var reset = document.createElement('style');
-    reset.textContent = ':host{display:block}.pretix-widget,.pretix-widget-wrapper{color:#222;color-scheme:light}';
+    reset.textContent = ':host{display:block}.eventyay-widget,.eventyay-widget-wrapper,.pretix-widget,.pretix-widget-wrapper{color:#222;color-scheme:light}';
     shadow.appendChild(reset);
     element.parentNode.insertBefore(host, element);
     shadow.appendChild(element);

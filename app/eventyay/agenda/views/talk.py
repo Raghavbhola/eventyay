@@ -26,6 +26,7 @@ from eventyay.agenda.export_resources import public_resource_attachments, public
 from eventyay.agenda.signals import register_recording_provider
 from eventyay.agenda.feedback_access import (
     TicketCheckResult,
+    can_act_on_feedback,
     feedback_is_public_for_submission,
     feedback_period_open,
     get_feedback_anonymous_mode,
@@ -578,7 +579,7 @@ class SingleExportView(EventPageMixin, TalkMixin, View):
                     'persons': [
                         {
                             'code': p.code,
-                            'name': p.get_display_name(),
+                            'name': sub.speaker_event_name(p),
                             'biography': localize_event_text(p.event_profile(event).biography)
                             if show_biography
                             else '',
@@ -788,7 +789,7 @@ class OnlineVideoJoin(EventPermissionRequired, View):
         }
         token = jwt.encode(payload, event.settings.venueless_secret, algorithm='HS256')
         redirect_url = urljoin(event.settings.venueless_url, f'#token={token}')
-        logger.info('Redirect URL to Video: %s', redirect_url)
+        logger.info('Redirecting to video for event %s', event.slug)
         return redirect_or_json_redirect(request, redirect_url)
 
 
@@ -813,6 +814,8 @@ class TalkFeedbackReactView(TalkMixin, View):
     def post(self, request, *args, **kwargs):
         if not request.user.is_authenticated:
             return JsonResponse({'error': 'Authentication required'}, status=HTTPStatus.UNAUTHORIZED)
+        if not can_act_on_feedback(request.user, self.submission):
+            return JsonResponse({'error': 'Feedback is not available'}, status=HTTPStatus.FORBIDDEN)
 
         feedback_id = kwargs.get('feedback_id')
         feedback = get_object_or_404(
@@ -846,6 +849,8 @@ class TalkFeedbackPublicActionView(TalkMixin, View):
     def post(self, request, *args, **kwargs):
         if not request.user.is_authenticated:
             return HttpResponse(status=HTTPStatus.UNAUTHORIZED)
+        if not can_act_on_feedback(request.user, self.submission):
+            return HttpResponse(status=HTTPStatus.FORBIDDEN)
 
         feedback_id = kwargs.get('feedback_id')
         action = request.POST.get('action')

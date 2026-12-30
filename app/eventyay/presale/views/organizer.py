@@ -4,7 +4,7 @@ from datetime import MAXYEAR, MINYEAR, UTC, date, datetime, time, timedelta
 from urllib.parse import quote, urlencode, urlparse, urlunparse
 
 import isoweek
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -37,6 +37,7 @@ from eventyay.presale.ical import get_ical
 from eventyay.presale.organizer_exports import (
     filter_qs_by_attr,
     get_organizer_export_events,
+    organizer_calendar_feed_query,
     render_organizer_export,
 )
 from eventyay.presale.views import OrganizerViewMixin
@@ -172,7 +173,11 @@ class EventListMixin:
             datetime_from = next_ev.date_from
 
         if datetime_from:
-            tz = ZoneInfo(next_ev.settings.timezone)
+            tz_name = next_ev.settings.timezone or settings.TIME_ZONE
+            try:
+                tz = ZoneInfo(tz_name)
+            except ZoneInfoNotFoundError:
+                tz = ZoneInfo(settings.TIME_ZONE)
             self.year = datetime_from.astimezone(tz).year
             self.month = datetime_from.astimezone(tz).month
         else:
@@ -280,7 +285,11 @@ class EventListMixin:
             datetime_from = next_ev.date_from
 
         if datetime_from:
-            tz = ZoneInfo(next_ev.settings.timezone)
+            tz_name = next_ev.settings.timezone or settings.TIME_ZONE
+            try:
+                tz = ZoneInfo(tz_name)
+            except ZoneInfoNotFoundError:
+                tz = ZoneInfo(settings.TIME_ZONE)
             self.year = datetime_from.astimezone(tz).isocalendar()[0]
             self.week = datetime_from.astimezone(tz).isocalendar()[1]
         else:
@@ -328,7 +337,10 @@ class OrganizerIndex(OrganizerViewMixin, EventListMixin, ListView):
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
         for event in ctx['events']:
-            event.tzname = ZoneInfo(event.cache.get_or_set('timezone', lambda: event.settings.timezone))
+            tz_name = event.cache.get_or_set(
+                'timezone', lambda e=event: e.settings.timezone or settings.TIME_ZONE
+            ) or settings.TIME_ZONE
+            event.tzname = ZoneInfo(tz_name)
             if event.has_subevents:
                 event.daterange = daterange(
                     event.min_from.astimezone(event.tzname),
@@ -361,8 +373,9 @@ def add_events_for_days(request, baseqs, before, after, ebd, timezones):
     if hasattr(request, 'organizer'):
         qs = filter_qs_by_attr(qs, request)
     for event in qs:
-        timezones.add(event.settings.timezones)
-        tz = ZoneInfo(event.settings.timezone)
+        tz_name = event.settings.timezone or settings.TIME_ZONE
+        timezones.add(tz_name)
+        tz = ZoneInfo(tz_name)
         datetime_from = event.date_from.astimezone(tz)
         date_from = datetime_from.date()
         if event.settings.show_date_to and event.date_to:
@@ -450,8 +463,9 @@ def add_subevents_for_days(qs, before, after, ebd, timezones, event=None, cart_n
             if hide:
                 continue
 
-        timezones.add(s.timezones)
-        tz = ZoneInfo(s.timezone)
+        tz_name = s.timezone or settings.TIME_ZONE
+        timezones.add(tz_name)
+        tz = ZoneInfo(tz_name)
         datetime_from = se.date_from.astimezone(tz)
         date_from = datetime_from.date()
         if name is None:
@@ -736,8 +750,7 @@ class WeekCalendarView(OrganizerViewMixin, EventListMixin, TemplateView):
 
 def _organizer_ical_url(request):
     ical_path = eventreverse(request.organizer, 'presale:organizer.ical')
-    if request.GET:
-        ical_path = f'{ical_path}?{request.GET.urlencode()}'
+    ical_path = f'{ical_path}?{organizer_calendar_feed_query(request, use_session=False)}'
     return request.build_absolute_uri(ical_path)
 
 
@@ -745,8 +758,10 @@ class OrganizerCalendarExportRedirectView(OrganizerViewMixin, View):
     def get(self, request, export_target, *args, **kwargs):
         ics_url = _organizer_ical_url(request)
         if export_target == 'google-calendar':
+            parsed = urlparse(ics_url)
+            google_cid = urlunparse(('http',) + parsed[1:]) if parsed.scheme == 'https' else ics_url
             return HttpResponseRedirect(
-                f'https://calendar.google.com/calendar/r?{urlencode({"cid": ics_url})}'
+                f'https://calendar.google.com/calendar/r?{urlencode({"cid": google_cid})}'
             )
         if export_target == 'webcal':
             parsed = urlparse(ics_url)

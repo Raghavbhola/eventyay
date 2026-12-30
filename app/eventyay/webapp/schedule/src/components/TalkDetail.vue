@@ -4,7 +4,7 @@
 		detail-top-actions(
 			:export-options="talkExportOptions",
 			:qrcodes-url="talkQrcodesUrl",
-			:show-fav="!favsReadOnly",
+			:show-fav="!favsReadOnly && !isSchedulePending",
 			:faved="isFaved",
 			@toggleFav="toggleFav")
 	.talk-wrapper(v-if="talkDetailReady")
@@ -90,8 +90,8 @@
 				.speaker(v-for="speaker of resolvedTalk.speakers", :key="speaker.code")
 					a.speaker-link(:href="getSpeakerLink(speaker)", @click="onSpeakerClick($event, speaker)")
 						img.avatar-circle(
-							v-if="speaker.avatar_thumbnail_default || speaker.avatar_thumbnail_tiny || speaker.avatar || speaker.avatar_url",
-							:src="speaker.avatar_thumbnail_default || speaker.avatar_thumbnail_tiny || speaker.avatar || speaker.avatar_url",
+							v-if="speaker.avatar_thumbnail_default || speaker.avatar || speaker.avatar_url || speaker.avatar_thumbnail_tiny",
+							:src="speaker.avatar_thumbnail_default || speaker.avatar || speaker.avatar_url || speaker.avatar_thumbnail_tiny",
 							loading="lazy",
 							decoding="async"
 						)
@@ -159,6 +159,7 @@ import ListPagination from './ListPagination.vue'
 import MarkdownContent from './MarkdownContent.vue'
 import DetailBackNav from './DetailBackNav.vue'
 import DetailTopActions from './DetailTopActions.vue'
+import { getLanguageNativeLabel } from '../../../i18n/index.js'
 
 export default {
 	name: 'TalkDetail',
@@ -259,17 +260,7 @@ export default {
 		sessionLanguageLabel () {
 			const code = this.resolvedTalk?.content_locale
 			if (!code || typeof code !== 'string') return ''
-			const tag = code.replace(/_/g, '-')
-			try {
-				return new Intl.DisplayNames([this.uiLocale], { type: 'language' }).of(tag) || code
-			} catch {
-				try {
-					const primary = tag.split('-')[0] || tag
-					return new Intl.DisplayNames([this.uiLocale], { type: 'language' }).of(primary) || code
-				} catch {
-					return code
-				}
-			}
+			return getLanguageNativeLabel(code) || code
 		},
 		inlineStarrersLimit() {
 			return 15
@@ -615,7 +606,7 @@ export default {
 			this.$emit('joinRoom', event)
 		},
 		async toggleFav() {
-			if (this.favsReadOnly) return
+			if (this.favsReadOnly || this.isSchedulePending) return
 			if (!this.resolvedTalk) return
 			const favId = this.resolvedTalk.code || this.resolvedTalk.id || this.talkId
 			if (this.isFaved) {
